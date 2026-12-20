@@ -137,8 +137,29 @@ struct DashScopeOutput {
 
 #[derive(Deserialize)]
 struct DashScopeEmbedding {
-    text_index: usize,
+    /// DashScope native responses historically use `text_index`, while
+    /// `qwen3.7-text-embedding-flash` intermittently emits `index` (alongside
+    /// `"type": "text"`). Accept either field and validate agreement if both appear.
+    #[serde(default)]
+    text_index: Option<usize>,
+    #[serde(default)]
+    index: Option<usize>,
     embedding: Vec<f32>,
+}
+
+impl DashScopeEmbedding {
+    fn resolved_index(&self, pos: usize) -> anyhow::Result<usize> {
+        match (self.text_index, self.index) {
+            (Some(ti), Some(idx)) if ti != idx => anyhow::bail!(
+                "DashScope item {pos} returned conflicting text_index ({ti}) and index ({idx})"
+            ),
+            (Some(ti), _) => Ok(ti),
+            (None, Some(idx)) => Ok(idx),
+            (None, None) => {
+                anyhow::bail!("DashScope item {pos} missing both text_index and index")
+            }
+        }
+    }
 }
 
 impl ApiEmbedder {
@@ -424,7 +445,7 @@ fn assemble_openai_embeddings(
     Ok(results)
 }
 
-/// 校验数量 + `text_index` 构成 `0..expected_len` 完整排列 + 维度校验 + L2 归一化。
+/// 校验数量 + `text_index`/`index` 构成 `0..expected_len` 完整排列 + 维度校验 + L2 归一化。
 fn assemble_dashscope_embeddings(
     embeddings: Vec<DashScopeEmbedding>,
     expected_len: usize,
@@ -439,31 +460,29 @@ fn assemble_dashscope_embeddings(
     }
 
     let mut slots: Vec<Option<Vec<f32>>> = vec![None; expected_len];
-    for item in embeddings {
-        if item.text_index >= expected_len {
+    for (pos, item) in embeddings.into_iter().enumerate() {
+        let idx = item.resolved_index(pos)?;
+        if idx >= expected_len {
             anyhow::bail!(
                 "DashScope returned text_index {} out of range for {} inputs",
-                item.text_index,
+                idx,
                 expected_len
             );
         }
-        if slots[item.text_index].is_some() {
-            anyhow::bail!(
-                "DashScope returned duplicate text_index {}",
-                item.text_index
-            );
+        if slots[idx].is_some() {
+            anyhow::bail!("DashScope returned duplicate text_index {}", idx);
         }
         if item.embedding.len() != dimensions {
             anyhow::bail!(
                 "DashScope returned {} dimensions for text_index {} but expected {}",
                 item.embedding.len(),
-                item.text_index,
+                idx,
                 dimensions
             );
         }
         let mut vec = item.embedding;
         super::l2_normalize(&mut vec)?;
-        slots[item.text_index] = Some(vec);
+        slots[idx] = Some(vec);
     }
 
     slots

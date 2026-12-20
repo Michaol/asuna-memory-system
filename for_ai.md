@@ -1,4 +1,4 @@
-# AMS (asuna-memory) v3.1.1 — AI Agent Execution Script
+# AMS (asuna-memory) v3.1.2 — AI Agent Execution Script
 
 **Reader:** an AI agent with shell access, no prior knowledge. **Goal:** install AMS, configure, start, verify. This is your only execution script: run steps in order, verify each, continue on PASS only; FAIL -> §7. All names/paths/ports/env vars are literal.
 
@@ -6,7 +6,7 @@ Data root: `~/.asuna` (Linux/macOS), `%USERPROFILE%\.asuna` (Windows). Binary: `
 
 **Shell convention:** all commands are bash. PowerShell equivalents: `curl -s <url>` -> `curl.exe -s <url>`; `VAR=value cmd` -> `$env:VAR='value'` then `cmd`; background/detach -> `Start-Process` (§5.2).
 
-**Release status:** `v3.1.1` is a bug-fix, concurrency/security hardening, Hermes capture-retry, and SonarQube-clean patch release on top of `v3.1.0` (cross-process multi-writer support: 1 gateway + N MCP `serve` + CLI per profile, and the no-AVX release build baseline). No schema migration (`user_version = 6` unchanged); embeddings remain locked to **1024-dim online APIs** (with keyword-only fallback when unconfigured). Release archives ship the binary plus `NOTICE.md` and `LICENSES/`, verified with `SHA256SUMS.txt`. Version expectations below still accept `<X>` = the exact version printed by your binary (`3.1.1` for this checkout).
+**Release status:** `v3.1.2` is a patch hotfix on top of `v3.1.1` / `v3.1.0` adding dual-schema `text_index`/`index` parsing for DashScope `qwen3.7-text-embedding-flash` responses (multi-writer lower bound remains `>= v3.1.0`). No schema migration (`user_version = 6` unchanged); embeddings remain locked to **1024-dim online APIs** (with keyword-only fallback when unconfigured). Release archives ship the binary plus `NOTICE.md` and `LICENSES/`, verified with `SHA256SUMS.txt`. Version expectations below still accept `<X>` = the exact version printed by your binary (`3.1.2` for this checkout).
 
 ## 1 Prerequisites
 
@@ -55,7 +55,7 @@ Get-FileHash asuna-memory-windows-x64.zip -Algorithm SHA256   # compare with lin
 Expand-Archive asuna-memory-windows-x64.zip . -Force
 ```
 
-**Verify:** `./asuna-memory --version` -> `asuna-memory 3.1.1` (record exact `<X>`).
+**Verify:** `./asuna-memory --version` -> `asuna-memory 3.1.2` (record exact `<X>`).
 
 **Put the binary on PATH — REQUIRED before continuing:**
 
@@ -74,7 +74,7 @@ $env:PATH = "$HOME\ams;$env:PATH"
 ```bash
 git clone https://github.com/Michaol/asuna-memory-system.git
 cd asuna-memory-system && cargo build --locked --release --bin asuna-memory
-./target/release/asuna-memory --version   # must print: asuna-memory 3.1.1
+./target/release/asuna-memory --version   # must print: asuna-memory 3.1.2
 ```
 
 On Linux x86_64 distros whose GCC defaults to `x86-64-v3` (e.g. Ubuntu 26.04+), prefix `CFLAGS_x86_64_unknown_linux_gnu="-march=x86-64"` if targeting CPUs without AVX.
@@ -100,7 +100,7 @@ Self-contained container build from repo root (§5.3); §6 HTTP checks run again
 | `embedding.dimensions` | `1024` | **Locked to `1024` in v3.0.0.** Any other explicit value is rejected on load with `rebuild --full` guidance |
 | `embedding.batch_size` | `32` | Per-call text count (`1..=1024`; DashScope auto-clamp: qwen3.7-text-embedding family native format `20`, other DashScope models/compatible-mode `10`) |
 
-Embedding API failures retry at most **3 attempts** per batch (sleeps `1s`, `2s` in production) on transient transport errors and HTTP `429`/`500`/`502`/`503`/`504` (exact enum — other 5xx such as 501/505/507 are permanent; strict permutation index validation + 32 MiB response limit). On exhaustion, the batch logs a warning and degrades to vectorless persistence (atoms are stored without a vector index and re-embedded by startup backfill).
+Embedding API failures retry at most **3 attempts** per batch (sleeps `1s`, `2s` in production) on transient transport errors and HTTP `429`/`500`/`502`/`503`/`504` (exact enum — other 5xx such as 501/505/507 are permanent; strict permutation index validation + 32 MiB response limit). For DashScope native responses, each embedding item accepts either `text_index` or `index` (required for `qwen3.7-text-embedding-flash`, which intermittently emits `index` alongside `"type":"text"`); if both appear they must agree, and conflicting or missing indices are rejected. On exhaustion, the batch logs a warning and degrades to vectorless persistence (atoms are stored without a vector index and re-embedded by startup backfill).
 
 ## 4 Configuration
 
@@ -218,7 +218,7 @@ Entrypoint extracts `--config` / `--profile` (both space and `=` forms) and forw
 
 | Line (literal prefix) | Healthy value (fail action) |
 |---|---|
-| `版本:` | `v<X>` (`v3.1.1`) |
+| `版本:` | `v<X>` (`v3.1.2`) |
 | `完整性检查:` | `OK` |
 | `外键约束:` | `ON` |
 | `嵌入后端:` | `无（纯关键词模式）` or `API (<url> / <model>, format=<fmt>, dim=1024)` |
@@ -230,7 +230,7 @@ Entrypoint extracts `--config` / `--profile` (both space and `=` forms) and forw
 
 ### 6.2 `/health`
 
-`curl -s http://127.0.0.1:8765/health` -> `{"status":"ok","version":"3.1.1"}`.
+`curl -s http://127.0.0.1:8765/health` -> `{"status":"ok","version":"3.1.2"}`.
 
 ### 6.3 Capture -> recall smoke
 
@@ -262,6 +262,8 @@ curl -s -X POST http://127.0.0.1:8765/recall -H 'content-type: application/json'
 | J | `vec_turns ... 维度变更，已清空向量索引` | schema upgraded or metric changed | run `asuna-memory rebuild` with API embedder active |
 | K | external `sqlite3` fails `no such tokenizer: jieba` | jieba tokenizer registered in-process only | use `asuna-memory sql "SELECT ..."` |
 | L | runtime `401` `{"error":"API key required"}` or `{"error":"Invalid API key"}` on every endpoint except `/health` | auth enabled (compose always sets `AMS_GATEWAY_API_KEY`) but the request carries no key or a wrong one | send `Authorization: Bearer <key>` (or `X-API-Key: <key>`) matching `AMS_GATEWAY_API_KEY` (§6.3); startup aborts are E/F instead |
+| M | `missing field 'text_index'` on DashScope `qwen3.7-text-embedding-flash` | binary `<= v3.1.1` hitting DashScope's intermittent `index` + `"type":"text"` schema drift | upgrade to `>= v3.1.2` and run incremental `asuna-memory rebuild` (no `--full` needed) to backfill any vectorless turns |
+| N | `doctor` prints `嵌入引擎状态: FAILED (timeout: connect)` | `ureq` uses one shared 10s `timeout_connect` budget across all resolved IPv6/IPv4 addresses, proxy negotiation, and TLS handshake (not reset per IP), and ignores `socks*` proxies | test `curl -4` vs `curl -6` against the embedding host (check for IPv6 blackhole), check stderr for ignored `socks*` `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` warnings, and verify outbound network reachability |
 
 ## 8 Reference
 
@@ -269,7 +271,7 @@ curl -s -X POST http://127.0.0.1:8765/recall -H 'content-type: application/json'
 
 | Route | Semantics |
 |---|---|
-| `GET /health` | `{"status":"ok","version":"3.1.1"}` |
+| `GET /health` | `{"status":"ok","version":"3.1.2"}` |
 | `GET /stats` | `{sessions,turns,vectors,entities,relations}` |
 | `POST /capture` | `{session_id,turns:[{role,content,timestamp?}],batch_id?}` -> `{status,turns_saved}` (appends turns; lock-free pre-embedding). `timestamp` accepts epoch-ms int or ISO 8601 string (omit for `now`; explicit `null` -> `400`). Optional `batch_id` (<=255 chars, no control chars) is an idempotency key: a same-`(session_id,batch_id)` retry returns the first stored `turns_saved` without re-appending; absent -> normal append (backward-compatible) |
 | `POST /recall` | `{query,top_k<=50 (default 10),max_tokens (clamped to 1_000_000),after,before,last_days}` -> `{memories,context,truncated}`; `top_k=0` or `max_tokens=0` -> skips DB/embedder and returns strictly empty (`memories:[]`, `context:""`, `truncated:false` — no L3-L5 either), and validation runs first so an invalid `after`/`before` still returns `400`; pre-embeds off lock |
@@ -360,7 +362,7 @@ memory:
   - `auto_recall` / `AMS_AUTO_RECALL` (default `true`)
   - `auto_store` / `AMS_AUTO_STORE` (default `true`)
 - **LLM tools exposed:** `memory_search(query, top_k?)`, `memory_save(content)`.
-- **Reliability (`v3.1.1`):** `AMSMemoryProvider` uses an ordered single FIFO queue (bounded `128`), isolated `requests.Session`, `30s` `/capture` timeout, automatic UUID `batch_id` + up to 2 retries on HTTP `503`/timeout (capture & `memory_save`), monotonic flush deadline, thread-safe session-ID locking, non-dict JSON response guarding, and `<recalled_memories>` delimiter escaping. Also ships `hermes-plugin/docker-compose.yml` + hash-locked `requirements-ci.txt`.
+- **Reliability (`v3.1.1+`):** `AMSMemoryProvider` uses an ordered single FIFO queue (bounded `128`), isolated `requests.Session`, `30s` `/capture` timeout, automatic UUID `batch_id` + up to 2 retries on HTTP `503`/timeout (capture & `memory_save`), monotonic flush deadline, thread-safe session-ID locking, non-dict JSON response guarding, and `<recalled_memories>` delimiter escaping. Also ships `hermes-plugin/docker-compose.yml` + hash-locked `requirements-ci.txt`.
 
 ### 8.7 Source map
 

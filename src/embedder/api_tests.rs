@@ -1,6 +1,6 @@
 use super::{
     assemble_dashscope_embeddings, assemble_openai_embeddings, read_json_capped, ApiEmbedder,
-    ApiFormat, DashScopeEmbedding, EmbedApiError, OpenAIData, OpenAIResponse,
+    ApiFormat, DashScopeEmbedding, DashScopeResponse, EmbedApiError, OpenAIData, OpenAIResponse,
     MAX_EMBED_RESPONSE_BYTES,
 };
 use crate::util::http_client::{
@@ -13,7 +13,8 @@ fn item(index: Option<usize>, embedding: Vec<f32>) -> OpenAIData {
 
 fn ds_item(text_index: usize, embedding: Vec<f32>) -> DashScopeEmbedding {
     DashScopeEmbedding {
-        text_index,
+        text_index: Some(text_index),
+        index: None,
         embedding,
     }
 }
@@ -619,4 +620,166 @@ fn test_dashscope_full_url_trims_trailing_slash() {
         emb_q.endpoint,
         "https://dashscope.aliyuncs.com/api/v1/services/embeddings/text-embedding/text-embedding?v=1"
     );
+}
+
+// --- DashScope dual-field JSON deserialization (`text_index` vs `index`) ---
+
+#[test]
+fn test_dashscope_deserialize_classic_text_index() {
+    let raw = r#"{
+        "output": {
+            "embeddings": [
+                {"text_index": 1, "embedding": [0.0, 4.0]},
+                {"text_index": 0, "embedding": [3.0, 0.0]}
+            ]
+        }
+    }"#;
+    let body: DashScopeResponse = serde_json::from_str(raw).unwrap();
+    let out = assemble_dashscope_embeddings(body.output.embeddings, 2, 2).unwrap();
+    assert_eq!(out, vec![vec![1.0, 0.0], vec![0.0, 1.0]]);
+}
+
+#[test]
+fn test_dashscope_deserialize_flash_index_with_type() {
+    let raw = r#"{
+        "output": {
+            "embeddings": [
+                {"embedding": [0.0, 5.0], "index": 1, "type": "text"},
+                {"embedding": [2.0, 0.0], "index": 0, "type": "text"}
+            ]
+        }
+    }"#;
+    let body: DashScopeResponse = serde_json::from_str(raw).unwrap();
+    let out = assemble_dashscope_embeddings(body.output.embeddings, 2, 2).unwrap();
+    assert_eq!(out, vec![vec![1.0, 0.0], vec![0.0, 1.0]]);
+}
+
+#[test]
+fn test_dashscope_deserialize_mixed_text_index_and_index() {
+    let raw = r#"{
+        "output": {
+            "embeddings": [
+                {"text_index": 2, "embedding": [0.0, 0.0, 6.0]},
+                {"index": 0, "type": "text", "embedding": [4.0, 0.0, 0.0]},
+                {"text_index": 1, "embedding": [0.0, 3.0, 0.0]}
+            ]
+        }
+    }"#;
+    let body: DashScopeResponse = serde_json::from_str(raw).unwrap();
+    let out = assemble_dashscope_embeddings(body.output.embeddings, 3, 3).unwrap();
+    assert_eq!(
+        out,
+        vec![
+            vec![1.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0],
+            vec![0.0, 0.0, 1.0],
+        ]
+    );
+}
+
+#[test]
+fn test_dashscope_deserialize_dual_fields_agree() {
+    let raw = r#"{
+        "output": {
+            "embeddings": [
+                {"text_index": 0, "index": 0, "type": "text", "embedding": [3.0, 0.0]}
+            ]
+        }
+    }"#;
+    let body: DashScopeResponse = serde_json::from_str(raw).unwrap();
+    let out = assemble_dashscope_embeddings(body.output.embeddings, 1, 2).unwrap();
+    assert_eq!(out, vec![vec![1.0, 0.0]]);
+}
+
+#[test]
+fn test_dashscope_deserialize_dual_fields_conflict_rejected() {
+    let raw = r#"{
+        "output": {
+            "embeddings": [
+                {"text_index": 0, "index": 1, "type": "text", "embedding": [1.0, 0.0]}
+            ]
+        }
+    }"#;
+    let body: DashScopeResponse = serde_json::from_str(raw).unwrap();
+    let err = assemble_dashscope_embeddings(body.output.embeddings, 1, 2).unwrap_err();
+    assert!(err.to_string().contains("conflicting"), "got: {err}");
+}
+
+#[test]
+fn test_dashscope_deserialize_missing_both_indices_rejected() {
+    let raw = r#"{
+        "output": {
+            "embeddings": [
+                {"embedding": [1.0, 0.0], "type": "text"}
+            ]
+        }
+    }"#;
+    let body: DashScopeResponse = serde_json::from_str(raw).unwrap();
+    let err = assemble_dashscope_embeddings(body.output.embeddings, 1, 2).unwrap_err();
+    assert!(err.to_string().contains("missing both"), "got: {err}");
+}
+
+#[test]
+fn test_embed_batch_dashscope_flash_index_schema_succeeds_without_retry() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = Arc::clone(&calls);
+
+    let handle = std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut len = 0usize;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap_or(0);
+            if n == 0 || line.trim_end().is_empty() {
+                break;
+            }
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = v.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut req_body = vec![0u8; len];
+        let _ = reader.read_exact(&mut req_body);
+        calls_srv.fetch_add(1, Ordering::SeqCst);
+
+        let payload = r#"{"output":{"embeddings":[{"embedding":[0.0,4.0],"index":1,"type":"text"},{"embedding":[3.0,0.0],"index":0,"type":"text"}]}}"#;
+        let resp = format!(
+            "HTTP/1.1 200 Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    });
+
+    let url = format!("http://{addr}/api/v1");
+    let emb = ApiEmbedder::new(
+        &url,
+        "sk-test",
+        "qwen3.7-text-embedding-flash",
+        2,
+        ApiFormat::DashScope,
+    )
+    .unwrap();
+    let out = emb
+        .embed_batch(
+            &[
+                "昨晚把 Hermes 插件的 batch_id 重试逻辑修好了",
+                "排查 DashScope qwen3.7-text-embedding-flash 返回 index 字段的问题",
+            ],
+            false,
+        )
+        .expect("flash index schema should deserialize and reorder cleanly");
+    handle.join().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(out, vec![vec![1.0, 0.0], vec![0.0, 1.0]]);
 }

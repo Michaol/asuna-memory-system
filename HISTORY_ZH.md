@@ -6,6 +6,17 @@
 
 ---
 
+### 从 v3.1.1 升级到 v3.1.2
+
+v3.1.2 是一次定向补丁修复版本，解决 DashScope `qwen3.7-text-embedding-flash` 响应字段双轨命名（`text_index` vs `index` + `"type":"text"`）导致的整批嵌入失败问题。
+
+**升级步骤**：替换二进制；**无 schema 迁移**（`user_version = 6` 不变）。如之前因 `missing field 'text_index'` 产生无向量轮次缺口，执行增量 `asuna-memory rebuild`（无需 `--full`）即可补齐。多写者版本下界仍为 **`>= v3.1.0`**。
+
+**v3.1.2 变更摘要：**
+- **DashScope 双索引字段兼容解析（`src/embedder/api.rs`）**：`DashScopeEmbedding` 改为 `text_index: Option<usize>` + `index: Option<usize>`，通过 `resolved_index` 统一解析；同时出现且相等则放行，冲突或皆缺失则显式报错，并保留严格的 `0..N` 全排列、重复索引、维度与 L2 归一化校验（避免 `#[serde(alias = "index")]` 在双字段共存时报 `duplicate field`）。
+- **回归测试（`src/embedder/api_tests.rs`）**：新增 7 项单元与本地 mock HTTP 测试，覆盖经典 `text_index`、`qwen3.7-text-embedding-flash` `index` + `"type":"text"`（含中文聊天文本）、同批混用、双字段同值/冲突、双字段皆缺失。
+- **文档（`for_ai.md`）**：更新 §3.2 DashScope 双索引解析语义，并在 §7 故障排查新增 `M`（`missing field 'text_index'`）与 `N`（`doctor` `timeout: connect` IPv6/`socks*` 排查）。
+
 ### 从 v3.1.0 升级到 v3.1.1
 
 v3.1.1 是一次补丁修复版本，完成全量代码复核修复、并发与安全加固、Hermes 插件写入可靠性增强，并清零全部 38 项 SonarCloud 问题。

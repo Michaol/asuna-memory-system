@@ -10,15 +10,15 @@
 
 ## Upgrade Guide
 
-### Upgrading from v3.1.0 to v3.1.1
+### Upgrading from v3.1.1 to v3.1.2
 
-v3.1.1 is a patch release delivering full code-review fixes, concurrency and security hardening (bounded memory in-tx checks, eviction tombstone filtering, FTS5 FFI cleanup, rebuild preserve-fresh & backfill circuit breaker, `doctor` integrity fail-closed, non-JSON `5xx` redaction), Hermes plugin `batch_id` / `503` retry reliability, and remediation of all 38 open SonarCloud issues. Full changelog: [HISTORY.md](HISTORY.md).
+v3.1.2 is a patch hotfix fixing DashScope `qwen3.7-text-embedding-flash` dual-schema response parsing (`text_index` vs `index` + `"type":"text"`), plus synced `for_ai.md` docs and troubleshooting. Full changelog: [HISTORY.md](HISTORY.md).
 
-**Breaking (must-read)**: No new breaking changes in v3.1.1. Carried forward from v3.1.0/v3.0.0/v2.7.0: (1) The v3.0.0 **1024-dim lock** still applies — `embedding.dimensions != 1024` is rejected at load; run `asuna-memory rebuild --full` once when migrating pre-v3.0 vector indexes. (2) **Overwrite failure contract**: `save_session` / CLI import pre-write JSONL outside the tx and rename it inside the tx; a prepare/rename failure rolls the DB back atomically. (3) **Multi-writer version lower bound**: all concurrent writers on a profile must be >= v3.1.0. (4) `/capture` SQLITE_BUSY/LOCKED retries up to 2 times and then returns **503 Service Unavailable** (retryable). (5) A non-empty `AMS_GATEWAY_API_KEY` env var implies auth enabled; set `AMS_GATEWAY_AUTH_ENABLED=false` to explicitly opt out on loopback.
+**Breaking (must-read)**: No new breaking changes in v3.1.2. Carried forward from v3.1.0/v3.0.0/v2.7.0: (1) The v3.0.0 **1024-dim lock** still applies — `embedding.dimensions != 1024` is rejected at load; run `asuna-memory rebuild --full` once when migrating pre-v3.0 vector indexes. (2) **Overwrite failure contract**: `save_session` / CLI import pre-write JSONL outside the tx and rename it inside the tx; a prepare/rename failure rolls the DB back atomically. (3) **Multi-writer version lower bound**: all concurrent writers on a profile must be >= v3.1.0. (4) `/capture` SQLITE_BUSY/LOCKED retries up to 2 times and then returns **503 Service Unavailable** (retryable). (5) A non-empty `AMS_GATEWAY_API_KEY` env var implies auth enabled; set `AMS_GATEWAY_AUTH_ENABLED=false` to explicitly opt out on loopback.
 
-Upgrade: replace the binary; **no schema migration** (`user_version = 6` unchanged); no `rebuild --full` needed when upgrading from v3.1.0 (only when migrating pre-v3.0 vectors). Network filesystems remain forbidden (SQLite WAL); concurrent writers must share `embedding.dimensions`. Source builds need Rust **1.89+**.
+Upgrade: replace the binary; **no schema migration** (`user_version = 6` unchanged); run incremental `asuna-memory rebuild` (no `--full` needed) only if earlier `missing field 'text_index'` failures left vectorless turns. Network filesystems remain forbidden (SQLite WAL); concurrent writers must share `embedding.dimensions`. Source builds need Rust **1.89+**.
 
-Upgrade guides for older versions (v3.1.0 and earlier) live in [HISTORY.md](HISTORY.md).
+Upgrade guides for older versions (v3.1.1 and earlier) live in [HISTORY.md](HISTORY.md).
 
 ### Architecture: Project Aegis
 
@@ -234,7 +234,7 @@ asuna-memory gateway --port 8765
 
 | Endpoint            | Method | Description                                                   |
 | ------------------- | ------ | ------------------------------------------------------------- |
-| `/health`           | GET    | Health check (`{"status":"ok","version":"3.1.1"}`)            |
+| `/health`           | GET    | Health check (`{"status":"ok","version":"3.1.2"}`)            |
 | `/stats`            | GET    | Database statistics                                           |
 | `/capture`          | POST   | Save conversation turns                                       |
 | `/recall`           | POST   | Progressive disclosure retrieval (`L3->L4->L5->L2->L1->L0`)   |

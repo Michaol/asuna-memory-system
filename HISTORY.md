@@ -6,6 +6,17 @@ For the latest version, see [README.md](README.md).
 
 ---
 
+### Upgrading from v3.1.1 to v3.1.2
+
+v3.1.2 is a targeted patch hotfix for DashScope `qwen3.7-text-embedding-flash` dual-schema responses (`text_index` vs `index` + `"type":"text"`).
+
+**Upgrade steps:** replace the binary; **no schema migration** (`user_version = 6` unchanged). If any turns were previously stored vectorless after `missing field 'text_index'` errors, run incremental `asuna-memory rebuild` (no `--full` needed). The multi-writer version lower bound remains **`>= v3.1.0`**.
+
+**v3.1.2 Changelog:**
+- **DashScope dual-index response parsing (`src/embedder/api.rs`)**: `DashScopeEmbedding` now accepts `text_index: Option<usize>` and `index: Option<usize>` (instead of requiring `text_index` only), resolves either field via `resolved_index`, accepts equal dual fields, rejects conflicting or missing indices, and preserves strict `0..N` permutation, duplicate, dimension, and L2 normalization checks. This avoids `#[serde(alias = "index")]` failing with `duplicate field` if both keys ever appear together.
+- **Regression tests (`src/embedder/api_tests.rs`)**: added 7 unit and mock HTTP tests covering classic `text_index`, `qwen3.7-text-embedding-flash` `index` + `"type":"text"` (with Chinese chat text), mixed batches, agreeing dual fields, conflicting dual fields, and missing-both rejections.
+- **Docs (`for_ai.md`)**: updated §3.2 with DashScope dual-index semantics and added §7 Troubleshooting rows `M` (`missing field 'text_index'`) and `N` (`doctor` `timeout: connect` IPv6/`socks*` diagnostics).
+
 ### Upgrading from v3.1.0 to v3.1.1
 
 v3.1.1 is a patch release delivering full code-review remediation, concurrency/security hardening, Hermes plugin capture reliability, and remediation of all 38 open SonarCloud issues.

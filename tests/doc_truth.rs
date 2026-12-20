@@ -195,11 +195,11 @@ fn readme_fts_describes_jieba_tokenizer() {
     }
 }
 
-/// 全部 5 处版本清单及活跃文档（README*、for_ai.md）必须与 CARGO_PKG_VERSION（3.1.1）严格一致。
+/// 全部 5 处版本清单及活跃文档（README*、for_ai.md）必须与 CARGO_PKG_VERSION（3.1.2）严格一致。
 #[test]
 fn version_manifests_are_in_sync() {
     let ver = env!("CARGO_PKG_VERSION");
-    assert_eq!(ver, "3.1.1", "crate version must be bumped to 3.1.1");
+    assert_eq!(ver, "3.1.2", "crate version must be bumped to 3.1.2");
 
     let cargo_toml = repo_file("Cargo.toml");
     assert!(
