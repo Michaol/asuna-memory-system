@@ -41,6 +41,46 @@ fn leading_sql_keyword(q: &str) -> String {
         .to_uppercase()
 }
 
+fn skip_quoted(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>, quote: char) {
+    while let Some((_, n)) = chars.next() {
+        if n != quote {
+            continue;
+        }
+        if chars.peek().is_some_and(|&(_, p)| p == quote) {
+            chars.next(); // 双写转义（'' / "" / ``），仍在引用内
+        } else {
+            break;
+        }
+    }
+}
+
+fn skip_bracket_ident(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>) {
+    for (_, n) in chars.by_ref() {
+        if n == ']' {
+            break;
+        }
+    }
+}
+
+fn skip_line_comment(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>) {
+    for (_, n) in chars.by_ref() {
+        if n == '\n' {
+            break;
+        }
+    }
+}
+
+fn skip_block_comment(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>) {
+    chars.next();
+    let mut prev = '\0';
+    for (_, n) in chars.by_ref() {
+        if prev == '*' && n == '/' {
+            break;
+        }
+        prev = n;
+    }
+}
+
 /// C2: 词法扫描——跳过 `'…'` / `"…"` / `` `…` `` 引用（双写转义）、`[…]` 方括号
 /// 标识符与 `--` / `/* */` 注释，收集引用/注释外的语句分隔符 `;` 位置。
 fn top_level_semicolons(q: &str) -> Vec<usize> {
@@ -48,41 +88,10 @@ fn top_level_semicolons(q: &str) -> Vec<usize> {
     let mut chars = q.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
         match c {
-            '\'' | '"' | '`' => {
-                while let Some((_, n)) = chars.next() {
-                    if n == c {
-                        if chars.peek().is_some_and(|&(_, p)| p == c) {
-                            chars.next(); // 双写转义（'' / "" / ``），仍在引用内
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            }
-            '[' => {
-                for (_, n) in chars.by_ref() {
-                    if n == ']' {
-                        break;
-                    }
-                }
-            }
-            '-' if chars.peek().is_some_and(|&(_, n)| n == '-') => {
-                for (_, n) in chars.by_ref() {
-                    if n == '\n' {
-                        break;
-                    }
-                }
-            }
-            '/' if chars.peek().is_some_and(|&(_, n)| n == '*') => {
-                chars.next();
-                let mut prev = '\0';
-                for (_, n) in chars.by_ref() {
-                    if prev == '*' && n == '/' {
-                        break;
-                    }
-                    prev = n;
-                }
-            }
+            '\'' | '"' | '`' => skip_quoted(&mut chars, c),
+            '[' => skip_bracket_ident(&mut chars),
+            '-' if chars.peek().is_some_and(|&(_, n)| n == '-') => skip_line_comment(&mut chars),
+            '/' if chars.peek().is_some_and(|&(_, n)| n == '*') => skip_block_comment(&mut chars),
             ';' => seps.push(i),
             _ => {}
         }

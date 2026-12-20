@@ -749,7 +749,8 @@ fn generate_v271_upgrade_fixtures() {
              INSERT INTO bounded_memory (id, target, content, created_at, updated_at, confidence, memory_type)
              VALUES (1, 'memory', '用户偏好混合语义检索', 1775802600000, 1775802600000, 'high', 'atom');
              INSERT INTO bounded_memory_fts(rowid, content) VALUES (1, '用 户 偏 好 混 合 语 义 检 索');
-             CREATE TRIGGER bounded_memory_ai AFTER INSERT ON bounded_memory BEGIN INSERT INTO bounded_memory_fts(rowid, content) VALUES (new.id, tokenize_zh(new.content)); END;",
+             CREATE TRIGGER bounded_memory_ai AFTER INSERT ON bounded_memory BEGIN INSERT INTO bounded_memory_fts(rowid, content) VALUES (new.id, tokenize_zh(new.content)); END;
+             PRAGMA user_version = 5;",
         )
         .unwrap();
         let ver: i32 = conn
@@ -837,9 +838,9 @@ fn test_v271_variant_a_upgrade_migrations_and_legacy_cleanup() {
         let ver: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert!(
-            ver >= 5,
-            "expected user_version >= 5 after upgrade, got {ver}"
+        assert_eq!(
+            ver, 6,
+            "expected user_version == 6 after upgrade, got {ver}"
         );
 
         let has_dedup: bool = conn
@@ -1010,7 +1011,7 @@ fn test_v271_variant_b_both_unicode61_migrates_to_jieba() {
         let ver: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert!(ver >= 5, "expected user_version >= 5, got {ver}");
+        assert_eq!(ver, 6, "expected user_version == 6, got {ver}");
         for tbl in ["turns_fts", "bounded_memory_fts"] {
             let sql: String = conn
                 .query_row(
@@ -1105,6 +1106,13 @@ fn test_v271_variant_b_bm_only_unicode61_d28_migrates() {
 
     {
         let conn = open_db_with_vec(&db_path);
+        let ver: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            ver, 6,
+            "expected user_version == 6 after D2-8 migration, got {ver}"
+        );
         let bm_sql: String = conn
             .query_row(
                 "SELECT sql FROM sqlite_master WHERE type='table' AND name='bounded_memory_fts'",

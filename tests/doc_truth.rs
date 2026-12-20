@@ -3,7 +3,7 @@
 //! - 安全叙述与实现对齐：HISTORY* 保留 v2.7.0 "no write-side scan" 历史实录，
 //!   v3.0.0 README* 须如实陈述 L1–L5 + reconcile_fix 写侧扫描与 L0 软审计；
 //! - README 引用的 doctor 标签（`图谱:`）与 FTS 分词器（`jieba`）与源码一致；
-//! - Cargo.toml / Cargo.lock / Hermes 插件所有版本清单同源锁定（3.0.0）；
+//! - Cargo.toml / Cargo.lock / Hermes 插件所有版本清单与活跃文档同源锁定（CARGO_PKG_VERSION）；
 //! - active 发布文档零过时 ONNX / model-download / Skill Memory 残留声明。
 
 use std::path::Path;
@@ -195,11 +195,11 @@ fn readme_fts_describes_jieba_tokenizer() {
     }
 }
 
-/// 全部 5 处版本清单必须与 CARGO_PKG_VERSION（3.0.0）严格一致。
+/// 全部 5 处版本清单及活跃文档（README*、for_ai.md）必须与 CARGO_PKG_VERSION（3.1.1）严格一致。
 #[test]
 fn version_manifests_are_in_sync() {
     let ver = env!("CARGO_PKG_VERSION");
-    assert_eq!(ver, "3.1.0", "crate version must be bumped to 3.1.0");
+    assert_eq!(ver, "3.1.1", "crate version must be bumped to 3.1.1");
 
     let cargo_toml = repo_file("Cargo.toml");
     assert!(
@@ -231,6 +231,23 @@ fn version_manifests_are_in_sync() {
         plugin_yaml.contains(&format!("version: {ver}")),
         "hermes-plugin/plugin.yaml 版本号与 {ver} 不一致"
     );
+
+    let for_ai = repo_file("for_ai.md");
+    assert!(
+        for_ai.starts_with(&format!("# AMS (asuna-memory) v{ver}")),
+        "for_ai.md 标题版本号与 {ver} 不一致"
+    );
+    let health_ver = format!("\"version\":\"{ver}\"");
+    for (name, doc) in [
+        ("for_ai.md", &for_ai),
+        ("README.md", &repo_file("README.md")),
+        ("README_ZH.md", &repo_file("README_ZH.md")),
+    ] {
+        assert!(
+            doc.contains(&health_ver),
+            "{name}: /health 版本示例与 {ver} 不一致"
+        );
+    }
 }
 
 /// 现行功能/安装说明（Architecture 起全章 + for_ai.md）不得残留已删除的本地 ONNX / model-download / Skill Memory 声明。

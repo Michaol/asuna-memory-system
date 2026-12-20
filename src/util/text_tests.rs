@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    build_safe_fts_or_query, build_safe_fts_query, escape_like, estimate_tokens,
+    extract_fts_or_terms, is_chinese_char, shared_jieba, tokenize_chinese, MAX_FTS_TERMS,
+};
 
 #[test]
 fn test_tokenize_chinese() {

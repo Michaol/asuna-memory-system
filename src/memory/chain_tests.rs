@@ -1,4 +1,4 @@
-use super::*;
+use super::{create_superseding, get_chain, get_latest_version};
 use crate::index::db::Db;
 
 fn setup() -> Db {

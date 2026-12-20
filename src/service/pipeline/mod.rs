@@ -426,7 +426,11 @@ fn retain_live_stored(db: &Db, stored: Vec<StoredAtom>) -> Vec<StoredAtom> {
     let res = crate::index::sql_util::for_each_in_chunk(
         &stored,
         |chunk, placeholders| -> Result<(), ()> {
-            let sql = format!("SELECT id FROM bounded_memory WHERE id IN ({placeholders})");
+            let sql = format!(
+                "SELECT bm.id FROM bounded_memory bm
+                 WHERE bm.id IN ({placeholders})
+                   AND NOT EXISTS (SELECT 1 FROM bounded_memory s WHERE s.supersedes_id = bm.id)"
+            );
             let mut stmt = db.conn().prepare(&sql).map_err(|e| {
                 tracing::warn!(
                     "Pipeline: live-atom check prepare failed ({e}); skipping graph integration/L2 this round"

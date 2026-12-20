@@ -1,4 +1,4 @@
-use super::*;
+use super::{assert_triples, Db, TripleInput};
 
 fn fresh_db() -> Db {
     let db = Db::open_memory().unwrap();

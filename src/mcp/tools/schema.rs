@@ -16,6 +16,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     },
                     "turns": {
                         "type": "array",
+                        "minItems": 1,
+                        "maxItems": 1000,
                         "items": {
                             "type": "object",
                             "required": ["timestamp", "role", "content"],
@@ -160,6 +162,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "triples": {
                         "type": "array",
                         "minItems": 1,
+                        "maxItems": 200,
                         "items": {
                             "type": "object",
                             "required": ["src", "rel", "dst"],

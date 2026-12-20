@@ -50,6 +50,8 @@ for arg in "$@"; do
         --profile=*)
             DOCTOR_ARGS+=(--profile "${arg#--profile=}")
             ;;
+        *)
+            ;;
     esac
 done
 

@@ -385,9 +385,9 @@ unsafe fn register_tokenizer_on_api<T: Tokenizer>(
         xTokenize: Some(x_tokenize::<T>),
     };
 
-    // Once `global_ptr` enters `xCreateTokenizer_v2`, SQLite FTS5's
-    // `fts5CreateTokenizer` invokes `xDestroy` even on non-OK return codes,
-    // so do not call `Box::from_raw(global_ptr)` on error here.
+    // Per SQLite FTS5 §7.1: if `xCreateTokenizer_v2` returns a non-SQLITE_OK error
+    // code, SQLite does NOT invoke `xDestroy`. Reclaim `global_ptr` here to prevent
+    // leaking non-ZST `T::Global` values and skipping `Drop`.
     let rc = unsafe {
         create_fn(
             api,
@@ -398,6 +398,9 @@ unsafe fn register_tokenizer_on_api<T: Tokenizer>(
         )
     };
     if rc != SQLITE_OK {
+        unsafe {
+            drop(Box::from_raw(global_ptr));
+        }
         return Err(RegisterTokenizerError::Fts5xCreateTokenizerFailed(rc));
     }
     Ok(())

@@ -591,3 +591,32 @@ fn test_bad_uri_error_is_redacted() {
     assert!(!msg2.contains("user:secret"), "leaked userinfo: {msg2}");
     assert!(!msg2.contains("secret"), "leaked secret: {msg2}");
 }
+
+#[test]
+fn test_dashscope_full_url_trims_trailing_slash() {
+    let emb = ApiEmbedder::new(
+        "https://dashscope.aliyuncs.com/api/v1/services/embeddings/text-embedding/text-embedding/",
+        "sk-test",
+        "text-embedding-v4",
+        1024,
+        ApiFormat::DashScope,
+    )
+    .unwrap();
+    assert_eq!(
+        emb.endpoint,
+        "https://dashscope.aliyuncs.com/api/v1/services/embeddings/text-embedding/text-embedding"
+    );
+
+    let emb_q = ApiEmbedder::new(
+        "https://dashscope.aliyuncs.com/api/v1/services/embeddings/text-embedding/text-embedding/?v=1",
+        "sk-test",
+        "text-embedding-v4",
+        1024,
+        ApiFormat::DashScope,
+    )
+    .unwrap();
+    assert_eq!(
+        emb_q.endpoint,
+        "https://dashscope.aliyuncs.com/api/v1/services/embeddings/text-embedding/text-embedding?v=1"
+    );
+}

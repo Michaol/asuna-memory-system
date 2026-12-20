@@ -507,7 +507,8 @@ class TestAMSMemoryProvider:
         provider.sync_turn("u", "a")
         provider._capture_queue.join()  # capture processed; worker now idle on timed get
         worker = provider._worker_thread
-        assert worker is not None and worker.is_alive()
+        assert worker is not None
+        assert worker.is_alive()
 
         provider._stop_event.set()  # shutdown's stop signal with NO sentinel queued
         worker.join(timeout=2.0)
@@ -1004,6 +1005,72 @@ class TestLoadConfig:
                 provider.sync_turn("u", "a")
         assert provider._worker_thread is None
         assert any("worker start failed" in r.message for r in caplog.records)
+
+    @patch("ams_memory.provider._CAPTURE_RETRY_BACKOFF", (0.0, 0.0))
+    @patch("ams_memory.provider.requests")
+    def test_capture_and_tool_save_retry_503_with_same_batch_id(self, mock_requests, provider):
+        session = MagicMock()
+        mock_requests.Session.return_value = session
+        resp_503 = Mock(status_code=503)
+        resp_200 = Mock(status_code=200)
+        resp_200.json.return_value = {"turns_saved": 1}
+        session.post.side_effect = [resp_503, resp_200]
+
+        turns = [{"role": "user", "content": "hi", "timestamp": 0}]
+        provider._post_capture(session, "s-retry", turns, batch_id="bid-123")
+        assert session.post.call_count == 2
+        first_json = session.post.call_args_list[0][1]["json"]
+        second_json = session.post.call_args_list[1][1]["json"]
+        assert first_json["batch_id"] == "bid-123"
+        assert second_json["batch_id"] == "bid-123"
+        assert session.post.call_args_list[0][1]["timeout"] == 30
+
+        session.post.reset_mock()
+        session.post.side_effect = [resp_503, resp_200]
+        provider._session_id = "s-save-retry"
+        res = provider._tool_save({"content": "remember this"})
+        assert res == {"saved": True}
+        assert session.post.call_count == 2
+        b1 = session.post.call_args_list[0][1]["json"]["batch_id"]
+        b2 = session.post.call_args_list[1][1]["json"]["batch_id"]
+        assert b1
+        assert b1 == b2
+        assert session.post.call_args_list[0][1]["timeout"] == 30
+
+    def test_blank_gateway_url_in_ams_json_preserves_env(self, hermes_home, monkeypatch, caplog):
+        monkeypatch.setenv("AMS_GATEWAY_URL", "http://my-gateway:8765")
+        (hermes_home / "ams.json").write_text(json.dumps({"gateway_url": "   "}), encoding="utf-8")
+        with caplog.at_level(logging.WARNING, logger="ams_memory.provider"):
+            cfg = _load_config()
+        assert cfg["gateway_url"] == "http://my-gateway:8765"
+        assert any("blank ams.json gateway_url" in r.message for r in caplog.records)
+
+    @patch("ams_memory.provider.requests")
+    def test_sync_turn_skips_non_str_content_safely(self, mock_requests, provider, caplog):
+        mock_requests.Session.return_value = MagicMock()
+        provider._session_id = "s-bad-type"
+        with caplog.at_level(logging.WARNING, logger="ams_memory.provider"):
+            provider.sync_turn([{"type": "text", "text": "x"}], None)  # type: ignore[arg-type]
+        assert provider._capture_queue.empty()
+        assert any("non-str user_content" in r.message for r in caplog.records)
+
+    @patch("ams_memory.provider.requests")
+    def test_flush_captures_exits_promptly_when_worker_dead(self, mock_requests, provider):
+        dead = MagicMock()
+        dead.is_alive.return_value = True
+        provider._worker_thread = dead
+        # Simulate worker dying right after the flush item is queued.
+        orig_put = provider._capture_queue.put
+
+        def put_and_die(item, timeout=None):
+            orig_put(item, timeout=timeout)
+            dead.is_alive.return_value = False
+
+        with patch.object(provider._capture_queue, "put", side_effect=put_and_die):
+            import time as _time
+            start = _time.monotonic()
+            provider._flush_captures(timeout=10.0)
+            assert _time.monotonic() - start < 2.0
 
 
 if __name__ == "__main__":

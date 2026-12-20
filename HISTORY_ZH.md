@@ -6,6 +6,19 @@
 
 ---
 
+### 从 v3.1.0 升级到 v3.1.1
+
+v3.1.1 是一次补丁修复版本，完成全量代码复核修复、并发与安全加固、Hermes 插件写入可靠性增强，并清零全部 38 项 SonarCloud 问题。
+
+**升级步骤**：替换二进制；**无 schema 迁移**（`user_version = 6` 不变）；从 `v3.1.0` 升级无需执行 `rebuild --full`。多写者版本下界仍为 **`>= v3.1.0`**。
+
+**v3.1.1 变更摘要：**
+- **L1 管道与有界记忆**：在 `retain_live_stored` 中排除自取代驱逐 tombstone，避免干扰实时去重；清理已落盘 tombstone 时同步删除孤儿 `entities` 引用；`MEMORY.md` 读取遇非 `NotFound` 错误改为 fail-closed；`write` 增加事务内 DB 容量校验，`update` 补齐事务内活跃行替换、C2 扫描、去重、容量与审计计数；修复 `reconcile` 被取代前驱的 tombstone 处理；`write_state::registry_key` 改为规范化最深已存在祖先路径；`graph_integration::ensure_atom_entity_exists` 增加归属校验；`security.rs` 增强混淆 `new instruction:` 变体检测。
+- **存储、FFI、重建与回填**：`fts5_ffi.rs` 在 FTS5 分词器注册失败时通过 `Box::from_raw` 回收内存；序列化失败时避免留下 0 字节孤儿 `.jsonl`；加固 `rebuild` `preserve_fresh_sessions`（并发删除不复活、`(Some, Some)` stat 检查、`is_file && is_contained_in_dir`）；Phase 2 向量回填跳过空白预览、遇 401/403 立即中止、增加 3 次失败熔断器并跳过空事务；`sqlite-vec` KNN `top_k` 钳制至 `4096`；收紧 `db_migrations`/`db`/`db_vec` 读快照与 `user_version` 单调性；修复 `overwrite` `turn_count` 为实际插入行数。
+- **CLI、MCP、HTTP、配置与嵌入客户端**：`doctor` 在 `PRAGMA integrity_check` 失败时 fail-closed（记录诊断错误并跳过 `--fix`/`--split-entries` 写入）；MCP `rebuild_index` 在退出时干净 join 后台线程并用 `OnceLock` 缓存工具名；MCP schema 为 `save_session.turns`（`1..=1000`）与 `graph_assert.triples`（`1..=200`）补齐 `minItems`/`maxItems`；HTTP 中间件脱敏非 JSON `5xx` 响应体；`search` 增加确定性二级排序 `(created_at DESC, id DESC)`；`config.json` 配置 `gateway.api_key` 但 `auth_enabled: false` 时发出告警；DashScope 完整路径 URL 去除尾部 `/`；`http_client` 重试 `BrokenPipe`/`Interrupted`。
+- **Hermes 插件**：`_CAPTURE_TIMEOUT = 30s`，capture 与 `memory_save` 均自动生成 UUID `batch_id` 并在 HTTP `503`/超时时最多重试 2 次；`requests.Session` 初始化纳入异常保护，`_flush_captures` 使用单调时钟截止时间；`ams.json` 忽略空白 `gateway_url`；增加非 `str` 轮次守卫与非法 `session_id` 告警。
+- **代码质量（SonarCloud）**：清零 Rust、Python、Dockerfile 与 shell 入口脚本共 38 项存量 SonarQube 问题。
+
 ### 从 v3.0.0 升级到 v3.1.0
 
 v3.1.0 是一次并发 + 构建正确性版本：让同一 profile 支持**多个并发写进程**（1 个 systemd gateway + N 个按会话 MCP `serve` + CLI），修复 v3.0.0 发布构建环境引入的**无 AVX CPU 上 SIGILL**，并调优 DashScope qwen3.7 嵌入批量。

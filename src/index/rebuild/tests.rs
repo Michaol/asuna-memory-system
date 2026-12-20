@@ -2249,3 +2249,60 @@ fn test_rebuild_begin_crosses_t0_new_session_preserved() {
     assert!(src.is_some(), "保留新建会话的 provenance 不得置 NULL");
     assert_eq!(turn_seqs(&db, "win-xexisting"), vec![1], "既有会话照常");
 }
+
+#[test]
+fn test_rebuild_window_concurrent_delete_not_resurrected() {
+    let (_tmp, conv, db_path, db) = window_fixture();
+    let header = header_for("win-del-both", "2026-04-01T10:00:00.000+08:00");
+    let path = conversation::write_session(&conv, &header, &[turn(1, "gone")]).unwrap();
+    rebuild_from_jsonl(&conv, &db, None, true).unwrap();
+
+    let dp = db_path.clone();
+    let p = path.clone();
+    window_hook::set(move || {
+        let db2 = Db::open(&dp).unwrap();
+        db2.conn()
+            .execute("DELETE FROM turns WHERE session_id = 'win-del-both'", [])
+            .unwrap();
+        db2.conn()
+            .execute("DELETE FROM sessions WHERE session_id = 'win-del-both'", [])
+            .unwrap();
+        std::fs::remove_file(&p).unwrap();
+    });
+
+    rebuild_from_jsonl(&conv, &db, None, true).unwrap();
+    assert!(
+        turn_seqs(&db, "win-del-both").is_empty(),
+        "concurrently deleted session (DB + file removed) must not be resurrected"
+    );
+}
+
+#[test]
+fn test_rebuild_branch_b_ignores_empty_and_dot_file_path() {
+    let (_tmp, conv, _db_path, db) = window_fixture();
+    let live = header_for("live-b", "2026-04-01T10:00:00.000+08:00");
+    conversation::write_session(&conv, &live, &[turn(1, "keep")]).unwrap();
+    rebuild_from_jsonl(&conv, &db, None, true).unwrap();
+
+    for (sid, fp) in [("ghost-empty", ""), ("ghost-dot", ".")] {
+        db.conn()
+            .execute(
+                "INSERT INTO sessions (session_id, start_ts, file_path, created_at, updated_at)
+                 VALUES (?1, 0, ?2, 1, 1)",
+                rusqlite::params![sid, fp],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO turns (session_id, seq, timestamp_ms, role, preview)
+                 VALUES (?1, 1, 0, 'user', 'ghost')",
+                rusqlite::params![sid],
+            )
+            .unwrap();
+    }
+
+    window_hook::set(|| {});
+    rebuild_from_jsonl(&conv, &db, None, true).unwrap();
+    assert!(turn_seqs(&db, "ghost-empty").is_empty());
+    assert!(turn_seqs(&db, "ghost-dot").is_empty());
+}

@@ -24,11 +24,14 @@ pub struct ToolHandler {
     pub(super) exec_lock: Arc<std::sync::Mutex<()>>,
     /// C8: 回填线程句柄——Drop 置位 shutdown 后 join，等待干净事务边界。
     backfill_handle: Option<std::thread::JoinHandle<()>>,
+    /// 后台 rebuild_index 线程句柄——Drop 置位 shutdown 后 join，防止进程退出
+    /// 瞬间撕裂清表或被释放的 exec_lock 唤醒开始重建。
+    pub(super) rebuild_handle: std::cell::RefCell<Option<std::thread::JoinHandle<()>>>,
 }
 
 /// C8: 带 shutdown 轮询地获取执行锁——Drop 置位 shutdown 后即使锁被 rebuild
 /// 长期持有也能及时退出（join 不会卡死）；poisoned 锁按 NEW-8 口径恢复。
-fn acquire_exec_lock<'a>(
+pub(super) fn acquire_exec_lock<'a>(
     lock: &'a std::sync::Mutex<()>,
     stop: &std::sync::atomic::AtomicBool,
 ) -> Option<std::sync::MutexGuard<'a, ()>> {
@@ -111,17 +114,24 @@ impl ToolHandler {
             shutdown,
             exec_lock,
             backfill_handle,
+            rebuild_handle: std::cell::RefCell::new(None),
         }
     }
 
     /// MCP 规范（tools / Error Handling，context7 核验 2026-07-28 schema）：
     /// 未知工具名属协议层错误（JSON-RPC -32602），区别于工具执行错误
     /// （content+isError）。server.rs 分发前用本函数判定；名单以
-    /// tool_definitions 为单一真相源，避免 schema 与路由两处维护漂移。
+    /// tool_definitions 为单一真相源，经 OnceLock 缓存避免每次 calls 重建 15 个 Schema。
     pub fn is_known_tool(name: &str) -> bool {
-        schema::tool_definitions()
-            .iter()
-            .any(|t| t["name"].as_str() == Some(name))
+        static KNOWN_TOOLS: std::sync::OnceLock<std::collections::HashSet<String>> =
+            std::sync::OnceLock::new();
+        let set = KNOWN_TOOLS.get_or_init(|| {
+            schema::tool_definitions()
+                .into_iter()
+                .filter_map(|t| t["name"].as_str().map(ToString::to_string))
+                .collect()
+        });
+        set.contains(name)
     }
 
     /// C6: 重建在写事务内清空 turns/sessions 并按 JSONL 快照重填。preserve-fresh 已
@@ -183,9 +193,12 @@ impl Drop for ToolHandler {
     fn drop(&mut self) {
         self.shutdown
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        // C8: join 回填线程——shutdown 在 chunk 边界被检查，线程在干净事务
-        // 边界退出后才释放，EOF/关机不再 mid-write detach。
+        // C8: join 回填与重建线程——shutdown 在锁获取/chunk 边界被检查，
+        // 线程在干净事务边界退出后才释放，EOF/关机不再 mid-write detach。
         if let Some(handle) = self.backfill_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.rebuild_handle.borrow_mut().take() {
             let _ = handle.join();
         }
     }

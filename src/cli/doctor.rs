@@ -17,7 +17,7 @@ pub(crate) fn cmd_doctor(
     // M8d: 诊断查询失败必须可感知——收集实际错误，输出含错误详情，
     // 结束时以非零退出码告知自动化调用方（对齐 rebuild W4 姿势）。
     let mut diag_errors: Vec<String> = Vec::new();
-    doctor_print_header(config, db, db_path, &mut diag_errors)?;
+    let integrity_ok = doctor_print_header(config, db, db_path, &mut diag_errors)?;
     doctor_print_embedder(config);
     doctor_print_limits_and_profiles(config);
     let turn_count = doctor_print_index_stats(db, &mut diag_errors);
@@ -27,13 +27,23 @@ pub(crate) fn cmd_doctor(
     }
 
     // 拆分多条目坏行（独立于 --fix：仅修复 DB 行数与 .md 条目数不一致，
-    // 不触发 .md/SQLite 的无损合并）。
+    // 不触发 .md/SQLite 的无损合并）。完整性检查失败时禁止执行任何写修复。
     if split_entries {
-        doctor_split_entries(config, db)?;
+        if integrity_ok {
+            doctor_split_entries(config, db)?;
+        } else {
+            println!("跳过 --split-entries 写修复：数据库未通过完整性检查");
+        }
     }
 
     // Bounded memory DB/.md 一致性检查
-    doctor_reconcile_all(config, db, fix)?;
+    let effective_fix = if fix && !integrity_ok {
+        println!("跳过 --fix 写修复：数据库未通过完整性检查");
+        false
+    } else {
+        fix
+    };
+    doctor_reconcile_all(config, db, effective_fix)?;
 
     doctor_print_consistency(config, db)?;
 
@@ -51,21 +61,18 @@ fn doctor_print_header(
     db: &Db,
     db_path: &Path,
     diag_errors: &mut Vec<String>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     println!("=== Asuna Memory Doctor ===");
     println!("版本: v{}", env!("CARGO_PKG_VERSION"));
     println!("数据目录: {}", config.data_dir.display());
     println!("Profile: {}", config.profile_id);
     println!("Profile 目录: {}", config.profile_dir().display());
     println!("数据库: {}", db_path.display());
-    println!(
-        "完整性检查: {}",
-        if db.integrity_check()? {
-            "OK"
-        } else {
-            "FAILED"
-        }
-    );
+    let integrity_ok = db.integrity_check()?;
+    if !integrity_ok {
+        diag_errors.push("数据库完整性检查失败 (PRAGMA integrity_check != ok)".to_string());
+    }
+    println!("完整性检查: {}", if integrity_ok { "OK" } else { "FAILED" });
     let fk_status = db
         .conn()
         .query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0));
@@ -80,7 +87,7 @@ fn doctor_print_header(
             }
         }
     );
-    Ok(())
+    Ok(integrity_ok)
 }
 
 fn doctor_print_embedder(config: &Config) {

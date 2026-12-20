@@ -6,6 +6,19 @@ For the latest version, see [README.md](README.md).
 
 ---
 
+### Upgrading from v3.1.0 to v3.1.1
+
+v3.1.1 is a patch release delivering full code-review remediation, concurrency/security hardening, Hermes plugin capture reliability, and remediation of all 38 open SonarCloud issues.
+
+**Upgrade steps:** replace the binary; **no schema migration** (`user_version = 6` unchanged); no `rebuild --full` is required when upgrading from `v3.1.0`. The multi-writer version lower bound remains **`>= v3.1.0`**.
+
+**v3.1.1 Changelog:**
+- **L1 pipeline & bounded memory**: exclude self-superseding eviction tombstones from live pipeline dedup (`retain_live_stored`); delete orphan `entities` refs when purging flushed tombstones; fail closed on non-`NotFound` `MEMORY.md` read errors; enforce in-tx DB capacity check in `write` and full in-tx live-row replacement, C2 scan, dedup, capacity, and audit count in `update`; fix `reconcile` superseded predecessor tombstoning; canonicalize deepest existing ancestor in `write_state::registry_key`; enforce ownership check in `graph_integration::ensure_atom_entity_exists`; detect obfuscated `new instruction:` variants in `security.rs`.
+- **Storage, FFI, rebuild & backfill**: reclaim `Box::from_raw` on FTS5 tokenizer registration failure (`fts5_ffi.rs`); prevent 0-byte orphan `.jsonl` files on serialization failure; harden `rebuild` `preserve_fresh_sessions` (concurrent delete non-resurrection, `(Some, Some)` stat check, `is_file && is_contained_in_dir`); Phase 2 vector backfill skips blank previews, aborts immediately on 401/403, adds a 3-failure circuit breaker, and skips empty transactions; clamp `sqlite-vec` KNN `top_k` to `4096`; tighten `db_migrations`/`db`/`db_vec` read snapshots and `user_version` monotonicity; fix `overwrite` `turn_count` to report actual inserted rows.
+- **CLI, MCP, HTTP, config & embedder**: `doctor` fails closed on `PRAGMA integrity_check` failure (records diagnostic error and skips `--fix`/`--split-entries` writes); MCP `rebuild_index` joins its background thread cleanly on shutdown and caches tool names via `OnceLock`; MCP schemas enforce `minItems`/`maxItems` on `save_session.turns` (`1..=1000`) and `graph_assert.triples` (`1..=200`); HTTP middleware redacts non-JSON `5xx` body text; deterministic `(created_at DESC, id DESC)` secondary sort in `search`; warn when `config.json` sets `gateway.api_key` with `auth_enabled: false`; trim trailing `/` on DashScope full-path URLs; retry `BrokenPipe`/`Interrupted` in `http_client`.
+- **Hermes plugin**: `_CAPTURE_TIMEOUT = 30s`, automatic UUID `batch_id` + up to 2 retries on HTTP `503`/timeout in both capture and `memory_save`, guarded `requests.Session` init and monotonic deadline in `_flush_captures`, blank `gateway_url` fallback in `ams.json`, non-`str` turn guard, and invalid `session_id` warning.
+- **Code quality (SonarCloud)**: resolved all 38 open SonarQube issues across Rust, Python, Dockerfile, and shell entrypoint.
+
 ### Upgrading from v3.0.0 to v3.1.0
 
 v3.1.0 is a concurrency + build-correctness release. It makes a profile safe for **multiple concurrent writer processes** (1 systemd gateway + N per-session MCP `serve` + CLI), fixes a **SIGILL on CPUs without AVX** introduced by the v3.0.0 release build environment, and tunes DashScope qwen3.7 embedding batching.

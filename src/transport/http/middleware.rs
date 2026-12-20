@@ -69,7 +69,19 @@ pub(super) async fn json_error_body(request: Request<Body>, next: Next) -> Respo
                 .await
                 .unwrap_or_default();
             let text = String::from_utf8_lossy(&bytes).trim().to_string();
-            let error = if text.is_empty() {
+            let error = if status.is_server_error() {
+                if !text.is_empty() {
+                    tracing::error!(
+                        "Gateway non-JSON {} error body redacted: {}",
+                        status.as_u16(),
+                        text
+                    );
+                }
+                status
+                    .canonical_reason()
+                    .unwrap_or("internal server error")
+                    .to_string()
+            } else if text.is_empty() {
                 status.canonical_reason().unwrap_or("error").to_string()
             } else {
                 text
@@ -182,7 +194,7 @@ fn parse_cors_origins(cors_origins: &[String]) -> Vec<axum::http::HeaderValue> {
         // M11: scheme/host 大小写无关，浏览器 Origin 恒小写、tower-http 逐字节比较
         // ——混合大小写配置项此前是合法 HeaderValue（不告警）却永不匹配，静默
         // fail-closed 拒绝。Origin 不含 path，整体小写是安全的。
-        .map(|s| s.to_ascii_lowercase())
+        .map(str::to_ascii_lowercase)
         .filter_map(|s| match s.parse() {
             Ok(v) => Some(v),
             Err(e) => {

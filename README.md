@@ -10,15 +10,15 @@
 
 ## Upgrade Guide
 
-### Upgrading from v3.0.0 to v3.1.0
+### Upgrading from v3.1.0 to v3.1.1
 
-v3.1.0 is a concurrency + build-correctness release: it adds **cross-process multi-writer support** (1 gateway + N MCP `serve` + CLI commands on the same profile), fixes the **no-AVX release build baseline** (release binaries no longer embed unguarded AVX2 C code that SIGILLs on CPUs without AVX), and tunes **embedding batching** for DashScope qwen3.7 models. Full changelog: [HISTORY.md](HISTORY.md).
+v3.1.1 is a patch release delivering full code-review fixes, concurrency and security hardening (bounded memory in-tx checks, eviction tombstone filtering, FTS5 FFI cleanup, rebuild preserve-fresh & backfill circuit breaker, `doctor` integrity fail-closed, non-JSON `5xx` redaction), Hermes plugin `batch_id` / `503` retry reliability, and remediation of all 38 open SonarCloud issues. Full changelog: [HISTORY.md](HISTORY.md).
 
-**Breaking (must-read)**: (1) The v3.0.0 **1024-dim lock** still applies — `embedding.dimensions != 1024` is rejected at load; run `asuna-memory rebuild --full` once when migrating pre-v3.0 vector indexes. (2) **Overwrite failure contract changed**: `save_session` / CLI import pre-write the JSONL outside the tx and rename it inside the tx; a prepare/rename failure now rolls the DB back atomically (the residual rename-OK/COMMIT-fail window heals via the next save or `rebuild --full`). (3) **Multi-writer version lower bound**: all concurrent writers on a profile must be >= v3.1.0; mixed old/new binaries are not covered by the multi-writer guarantees. (4) `/capture` SQLITE_BUSY/LOCKED now retries up to 2 times and then returns **503 Service Unavailable** (retryable) instead of 500. (5) Carried from v2.7.0: a non-empty `AMS_GATEWAY_API_KEY` env var still implies auth enabled; set `AMS_GATEWAY_AUTH_ENABLED=false` to explicitly opt out on loopback.
+**Breaking (must-read)**: No new breaking changes in v3.1.1. Carried forward from v3.1.0/v3.0.0/v2.7.0: (1) The v3.0.0 **1024-dim lock** still applies — `embedding.dimensions != 1024` is rejected at load; run `asuna-memory rebuild --full` once when migrating pre-v3.0 vector indexes. (2) **Overwrite failure contract**: `save_session` / CLI import pre-write JSONL outside the tx and rename it inside the tx; a prepare/rename failure rolls the DB back atomically. (3) **Multi-writer version lower bound**: all concurrent writers on a profile must be >= v3.1.0. (4) `/capture` SQLITE_BUSY/LOCKED retries up to 2 times and then returns **503 Service Unavailable** (retryable). (5) A non-empty `AMS_GATEWAY_API_KEY` env var implies auth enabled; set `AMS_GATEWAY_AUTH_ENABLED=false` to explicitly opt out on loopback.
 
-Upgrade: replace the binary; **no schema migration** (`user_version = 6` unchanged); run `asuna-memory rebuild --full` only if migrating pre-v3.0 vectors. Network filesystems remain forbidden (SQLite WAL); concurrent writers must share `embedding.dimensions`. Source builds need Rust **1.89+**.
+Upgrade: replace the binary; **no schema migration** (`user_version = 6` unchanged); no `rebuild --full` needed when upgrading from v3.1.0 (only when migrating pre-v3.0 vectors). Network filesystems remain forbidden (SQLite WAL); concurrent writers must share `embedding.dimensions`. Source builds need Rust **1.89+**.
 
-Upgrade guides for older versions (v3.0.0 and earlier) live in [HISTORY.md](HISTORY.md).
+Upgrade guides for older versions (v3.1.0 and earlier) live in [HISTORY.md](HISTORY.md).
 
 ### Architecture: Project Aegis
 
@@ -29,7 +29,7 @@ Project Aegis is a 6-layer hierarchical memory architecture (L0-L5) with an axum
 - **L0 Conversation**: JSONL source-of-truth archives + SQLite `turns` + `turns_fts` (jieba tokenizer, `LIKE` fallback for punctuation-only queries)
 - **L1 Atom Extraction** (P3): LLM-based automatic fact extraction with lock-free JSONL turn loading, A-MAC batched admission scoring, Evolution Chain versioning (`supersedes_id` pointer chain), and hybrid FTS5 + `vec_bounded_memory` RRF recall
 - **L2 Scenario** (P5, opt-in): Semantic clustering (reusing Phase 3 atom embeddings) + LLM summarization stored in `bounded_memory` (`memory_type='scenario'`) + `memory/scenarios/*.md` mirrors
-- **L3 Persona** (P5, opt-in): Generated user profile (`memory/persona.md`) synthesized from L2 scenarios with multi-row DB fallback and token-budget capping (1200-char ceiling, 40% share cap)
+- **L3 Persona** (P5, opt-in): Generated user profile (`memory/persona.md`) synthesized from L2 scenarios; `/recall` checks live DB `target='user'` rows first (multi-row concat) and falls back to `persona.md` -> `USER.md`, with token-budget capping (1200-char ceiling, 40% share cap)
 - **L4 Mental Models & L5 Intent Prediction** (P6, opt-in): Single-call batched cognitive framework (`memory/mental_models/*.md`) and intent prediction (`memory/intent/*.md`) generation with per-document fallback and 7-day freshness gating on `/recall`
 
 🟢 **HTTP REST Gateway (P1)**
@@ -47,7 +47,7 @@ Project Aegis is a 6-layer hierarchical memory architecture (L0-L5) with an axum
 🟢 **Graph Enhancements (P8)**
 
 - Bounded BFS traversal — HTTP `/search` (multi-hop) + `/graph/neighbors` and MCP `graph_neighbors` cap visited nodes at `10_000` (`MAX_VISITED_NODES` / `MAX_NEIGHBOR_VISITED`); MCP `graph_path` caps node expansions at `5_000` (`MAX_PATH_RESULTS`)
-- Automatic graph integration for L1 atoms (`mentions` / `supersedes` / `from_session` / `related_to` relations)
+- Automatic graph integration for L1 atoms (`mentions` / `supersedes` / `from_session` relations)
 
 🔵 **Security & Storage Integrity**
 
@@ -234,7 +234,7 @@ asuna-memory gateway --port 8765
 
 | Endpoint            | Method | Description                                                   |
 | ------------------- | ------ | ------------------------------------------------------------- |
-| `/health`           | GET    | Health check (`{"status":"ok","version":"3.1.0"}`)            |
+| `/health`           | GET    | Health check (`{"status":"ok","version":"3.1.1"}`)            |
 | `/stats`            | GET    | Database statistics                                           |
 | `/capture`          | POST   | Save conversation turns                                       |
 | `/recall`           | POST   | Progressive disclosure retrieval (`L3->L4->L5->L2->L1->L0`)   |
@@ -288,7 +288,7 @@ docker build -t asuna-memory .
 # to it — the entrypoint doctor fails on the very first run.
 mkdir -p ~/.asuna
 
-docker run -p 127.0.0.1:8765:8765 -v ~/.asuna:/home/asuna/.asuna \
+docker run --stop-timeout 40 -p 127.0.0.1:8765:8765 -v ~/.asuna:/home/asuna/.asuna \
   -e AMS_GATEWAY_BIND_HOST=0.0.0.0 -e AMS_GATEWAY_API_KEY=your-secret-key \
   asuna-memory
 ```

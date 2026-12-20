@@ -1,4 +1,4 @@
-use super::*;
+use super::{Db, VectorStore};
 
 /// 生成一个测试向量（维度从 Db 配置读取，只有一个非零分量）
 fn make_test_vec(db: &Db, val: f32) -> Vec<f32> {

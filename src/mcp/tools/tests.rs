@@ -959,7 +959,7 @@ fn test_search_sessions_absent_or_null_search_mode_and_role_keep_defaults() {
 #[test]
 fn test_rebuild_index_resets_status_when_thread_spawn_fails() {
     let (handler, _tmp) = fresh_handler(false, false);
-    let fail_spawn = |_body: Box<dyn FnOnce() + Send + 'static>| -> std::io::Result<()> {
+    let fail_spawn = |_body: Box<dyn FnOnce() + Send + 'static>| -> std::io::Result<Option<std::thread::JoinHandle<()>>> {
         Err(std::io::Error::new(
             std::io::ErrorKind::OutOfMemory,
             "simulated spawn failure",
@@ -993,7 +993,7 @@ fn test_rebuild_index_resets_status_when_thread_spawn_fails() {
 fn test_rebuild_failure_appends_to_accumulated_errors() {
     let (handler, _tmp) = fresh_handler(false, false);
     let progress = handler.rebuild_progress.clone();
-    let fail_spawn = move |_body: Box<dyn FnOnce() + Send + 'static>| -> std::io::Result<()> {
+    let fail_spawn = move |_body: Box<dyn FnOnce() + Send + 'static>| -> std::io::Result<Option<std::thread::JoinHandle<()>>> {
         let mut p = crate::util::recover_poison(&progress);
         p.errors.push("a.jsonl: turn 3 插入失败".to_string());
         Err(std::io::Error::new(
@@ -1331,5 +1331,42 @@ fn test_role_enums_match_valid_roles() {
     assert_eq!(
         search["inputSchema"]["properties"]["role"]["enum"],
         json!(crate::util::VALID_ROLES)
+    );
+}
+
+#[test]
+fn test_tool_handler_drop_cancels_queued_rebuild_without_deadlock() {
+    let (handler, _tmp) = fresh_handler(false, false);
+    let exec_lock = handler.exec_lock.clone();
+    let progress = handler.rebuild_progress.clone();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _guard = exec_lock.lock().unwrap();
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv();
+    });
+    locked_rx.recv().unwrap();
+
+    let resp = handler.rebuild_index().unwrap();
+    assert_eq!(resp["status"], "started");
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    // Drop on this thread while `holder` still holds exec_lock — must return promptly.
+    let start = std::time::Instant::now();
+    drop(handler);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(3),
+        "ToolHandler::drop must not deadlock waiting for queued rebuild"
+    );
+    let _ = release_tx.send(());
+    holder.join().unwrap();
+
+    let p = crate::util::recover_poison(&progress);
+    assert_eq!(p.status, crate::index::rebuild::RebuildStatus::Failed);
+    assert!(
+        p.errors.iter().any(|e| e.contains("cancelled")),
+        "queued rebuild should record cancellation: {:?}",
+        p.errors
     );
 }

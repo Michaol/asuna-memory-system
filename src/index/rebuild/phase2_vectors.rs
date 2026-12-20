@@ -70,7 +70,7 @@ fn load_pending_vector_page(
 ) -> anyhow::Result<Vec<(i64, String)>> {
     let mut stmt = conn.prepare(
         "SELECT t.id, t.preview FROM turns t
-         WHERE t.preview IS NOT NULL AND t.id > ?1
+         WHERE t.preview IS NOT NULL AND TRIM(t.preview) != '' AND t.id > ?1
            AND NOT EXISTS (SELECT 1 FROM vec_turns_rowids v WHERE v.rowid = t.id)
          ORDER BY t.id LIMIT ?2",
     )?;
@@ -86,13 +86,13 @@ fn load_pending_vector_page(
 /// 汇总到 stats.errors，避免"全部插入失败却报告成功"的静默退化。
 fn query_vector_backlog_counts(conn: &rusqlite::Connection) -> anyhow::Result<(i64, i64)> {
     let total_turns: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM turns WHERE preview IS NOT NULL",
+        "SELECT COUNT(*) FROM turns WHERE preview IS NOT NULL AND TRIM(preview) != ''",
         [],
         |r| r.get(0),
     )?;
     let pending_total: i64 = conn.query_row(
         "SELECT COUNT(*) FROM turns t
-         WHERE t.preview IS NOT NULL
+         WHERE t.preview IS NOT NULL AND TRIM(t.preview) != ''
            AND NOT EXISTS (SELECT 1 FROM vec_turns_rowids v WHERE v.rowid = t.id)",
         [],
         |r| r.get(0),
@@ -195,6 +195,9 @@ fn run_pending_vector_rebuild(
     ))
 }
 
+/// 连续失败熔断阈值（与 `db_backfill` 同口径）。
+const MAX_CONSECUTIVE_VECTOR_FAILURES: usize = 3;
+
 fn run_vector_batch_pages(
     conn: &rusqlite::Connection,
     ctx: &VectorBatchContext<'_>,
@@ -203,11 +206,16 @@ fn run_vector_batch_pages(
 ) -> anyhow::Result<()> {
     let mut last_id = 0i64;
     let mut tx_idx = 0usize;
+    let mut consecutive_failures = 0usize;
     while let Some(page) =
         Some(load_pending_vector_page(conn, last_id, tx_batch_size)?).filter(|p| !p.is_empty())
     {
         last_id = page.last().map_or(last_id, |&(id, _)| id);
-        process_vector_db_batch(ctx, tx_idx, &page, counters)?;
+        let aborted =
+            process_vector_db_batch(ctx, tx_idx, &page, counters, &mut consecutive_failures)?;
+        if aborted {
+            break;
+        }
         tx_idx += 1;
     }
     Ok(())
@@ -216,29 +224,62 @@ fn run_vector_batch_pages(
 /// 向量错误样本保留上限
 const MAX_ERR_SAMPLES: usize = 5;
 
-/// 处理单个事务批：先事务外嵌入+量化，再 IMMEDIATE 事务批量 INSERT
+enum EmbedChunkOutcome {
+    Done,
+    Failed,
+    Permanent,
+}
+
+/// 处理单个事务批：先事务外嵌入+量化，再 IMMEDIATE 事务批量 INSERT。
+/// 返回 `true` 表示触发永久错误（401/403）或连续失败熔断，调用方应中止后续页。
 fn process_vector_db_batch(
     ctx: &VectorBatchContext<'_>,
     tx_idx: usize,
     db_chunk: &[(i64, String)],
     counters: &mut VectorBatchCounters,
-) -> anyhow::Result<()> {
+    consecutive_failures: &mut usize,
+) -> anyhow::Result<bool> {
     // 1) 事务外：本事务批的全部嵌入 + int8 量化（纯内存产物 (turn_id, bytes)）
     let mut rows: Vec<(i64, Vec<u8>)> = Vec::with_capacity(db_chunk.len());
+    let mut aborted = false;
     for embed_chunk in db_chunk.chunks(ctx.embed_batch_size) {
-        embed_quantize_chunk(
+        match embed_quantize_chunk(
             ctx.embedder,
             embed_chunk,
             &mut rows,
             &mut counters.failed_count,
             &mut counters.errors,
-        );
+        ) {
+            EmbedChunkOutcome::Done => *consecutive_failures = 0,
+            EmbedChunkOutcome::Permanent => {
+                tracing::warn!(
+                    target: "asuna_memory::index::rebuild",
+                    "Phase 2: 遇到永久认证错误 (401/403)，中止剩余向量嵌入"
+                );
+                aborted = true;
+                break;
+            }
+            EmbedChunkOutcome::Failed => {
+                *consecutive_failures += 1;
+                if *consecutive_failures >= MAX_CONSECUTIVE_VECTOR_FAILURES {
+                    tracing::warn!(
+                        target: "asuna_memory::index::rebuild",
+                        "Phase 2: 连续失败 {} 次，触发熔断中止剩余向量嵌入",
+                        MAX_CONSECUTIVE_VECTOR_FAILURES
+                    );
+                    aborted = true;
+                    break;
+                }
+            }
+        }
     }
 
-    // 2) 短事务：只写不联网（RAII IMMEDIATE 事务）
-    let tx = ctx.db.immediate_tx()?;
-    insert_quantized_vector_rows(&tx, &rows, counters)?;
-    tx.commit()?;
+    // 2) 短事务：只写不联网（RAII IMMEDIATE 事务）；空批不抢写锁。
+    if !rows.is_empty() {
+        let tx = ctx.db.immediate_tx()?;
+        insert_quantized_vector_rows(&tx, &rows, counters)?;
+        tx.commit()?;
+    }
 
     tracing::info!(
         target: "asuna_memory::index::rebuild",
@@ -258,7 +299,7 @@ fn process_vector_db_batch(
         );
     }
 
-    Ok(())
+    Ok(aborted)
 }
 
 pub(super) fn insert_quantized_vector_rows(
@@ -343,7 +384,7 @@ fn embed_quantize_chunk(
     rows: &mut Vec<(i64, Vec<u8>)>,
     failed_count: &mut usize,
     errors: &mut Vec<String>,
-) {
+) -> EmbedChunkOutcome {
     let texts: Vec<&str> = embed_chunk.iter().map(|(_, p)| p.as_str()).collect();
     let embeddings = match embedder.embed_documents(&texts) {
         Ok(embs) => embs,
@@ -357,7 +398,11 @@ fn embed_quantize_chunk(
             if errors.len() < MAX_ERR_SAMPLES {
                 errors.push(format!("批量嵌入失败 ({} 条): {}", texts.len(), e));
             }
-            return;
+            return if crate::index::db_backfill::is_permanent_backfill_error(&e) {
+                EmbedChunkOutcome::Permanent
+            } else {
+                EmbedChunkOutcome::Failed
+            };
         }
     };
 
@@ -379,4 +424,5 @@ fn embed_quantize_chunk(
         }
         rows.push((*turn_id, crate::embedder::quantize_to_int8(embedding)));
     }
+    EmbedChunkOutcome::Done
 }

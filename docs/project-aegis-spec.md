@@ -1,8 +1,10 @@
 # AMS "Project Aegis" — 功能与技术规格书
 
+> **⚠️ 历史归档声明**：本文档为 v2.0.0 规划期的历史规格草稿，部分内容（如 `memory/intents/`、`memory/skills/`、`axum 0.7`、768 维本地 ONNX、`model-download` 等）已被后续版本重构或移除。**当前 `v3.1.1` 实现与接口契约请以 [`for_ai.md`](../for_ai.md) 和 [`README.md`](../README.md) 为准。**
+
 > 版本：v2.0.0 目标规格
 > 日期：2026-05-29
-> 状态：规划中
+> 状态：历史规格（已归档）
 
 ---
 

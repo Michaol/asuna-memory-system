@@ -1,4 +1,4 @@
-use super::*;
+use super::canonicalize;
 
 #[test]
 fn test_canonicalize_basic_lowercase() {

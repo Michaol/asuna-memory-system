@@ -62,7 +62,8 @@ impl<'a> VectorStore<'a> {
              LIMIT ?2",
         )?;
 
-        let limit = i64::try_from(top_k).unwrap_or(i64::MAX);
+        // sqlite-vec hard limit SQLITE_VEC_VEC0_K_MAX = 4096 (verified via context7).
+        let limit = top_k.min(4096) as i64;
         let rows = stmt.query_map(rusqlite::params![bytes, limit], |row| {
             let rowid: i64 = row.get(0)?;
             let distance: Option<f32> = row.get(1)?;

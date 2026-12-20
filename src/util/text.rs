@@ -89,44 +89,36 @@ fn extract_fts_terms(query: &str) -> Vec<String> {
 /// 并把停用词全 AND 起来，任何含停用词的中文查询（如"数据库的性能"）都会因
 /// 停用词在索引中不存在而恒返回 0 行——比原 phrase 行为更差。OR 回退则不受影响
 /// （停用词项命中 0 行不影响其余项），且让中文多词查询终于能命中非邻接文档。
-fn extract_fts_or_terms(query: &str) -> Vec<String> {
-    let mut groups: Vec<Vec<String>> = Vec::new();
-    for tok in query.split(|c: char| !is_fts_term_char(c)) {
-        if tok.is_empty() || !tok.chars().any(char::is_alphanumeric) {
-            continue;
-        }
-        let mut group = Vec::new();
-        if has_cjk(tok) {
-            for t in shared_jieba().cut(tok, true) {
-                let w = t.word.trim();
-                if w.is_empty() || !w.chars().any(char::is_alphanumeric) {
-                    continue;
-                }
-                group.push(w.to_lowercase());
-            }
-        } else {
-            group.push(tok.to_string());
-        }
-        if !group.is_empty() {
-            groups.push(group);
-        }
+fn split_fts_or_group(tok: &str) -> Vec<String> {
+    if !has_cjk(tok) {
+        return vec![tok.to_string()];
     }
+    shared_jieba()
+        .cut(tok, true)
+        .into_iter()
+        .map(|t| t.word.trim())
+        .filter(|w| !w.is_empty() && w.chars().any(char::is_alphanumeric))
+        .map(str::to_lowercase)
+        .collect()
+}
 
-    // W28: 按 token 组轮询并大小写不敏感去重，避免首个长中文 token 占满 32 词预算。
+fn round_robin_fts_terms(groups: &[Vec<String>]) -> Vec<String> {
     let mut terms = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut round = 0usize;
     while terms.len() < MAX_FTS_TERMS {
         let mut progressed = false;
-        for group in &groups {
-            if let Some(raw) = group.get(round) {
-                progressed = true;
-                if seen.insert(raw.to_lowercase()) {
-                    terms.push(quote_term(raw));
-                    if terms.len() >= MAX_FTS_TERMS {
-                        break;
-                    }
-                }
+        for group in groups {
+            let Some(raw) = group.get(round) else {
+                continue;
+            };
+            progressed = true;
+            if !seen.insert(raw.to_lowercase()) {
+                continue;
+            }
+            terms.push(quote_term(raw));
+            if terms.len() >= MAX_FTS_TERMS {
+                return terms;
             }
         }
         if !progressed {
@@ -135,6 +127,17 @@ fn extract_fts_or_terms(query: &str) -> Vec<String> {
         round += 1;
     }
     terms
+}
+
+fn extract_fts_or_terms(query: &str) -> Vec<String> {
+    let groups: Vec<Vec<String>> = query
+        .split(|c: char| !is_fts_term_char(c))
+        .filter(|tok| !tok.is_empty() && tok.chars().any(char::is_alphanumeric))
+        .map(split_fts_or_group)
+        .filter(|g| !g.is_empty())
+        .collect();
+    // W28: 按 token 组轮询并大小写不敏感去重，避免首个长中文 token 占满 32 词预算。
+    round_robin_fts_terms(&groups)
 }
 
 /// Build a safe multi-term FTS5 MATCH expression using implicit `AND`.

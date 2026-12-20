@@ -76,6 +76,7 @@ Hermes scans `$HERMES_HOME/plugins/` for directories containing `provider.py` wi
 mkdir -p ~/.asuna
 
 docker run -d \
+  --stop-timeout 40 \
   --name ams-gateway \
   -p 127.0.0.1:8765:8765 \
   -v ~/.asuna:/home/asuna/.asuna \

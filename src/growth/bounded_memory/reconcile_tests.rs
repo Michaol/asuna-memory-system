@@ -1,4 +1,4 @@
-use super::*;
+use super::{query_bad_multi_entry_rows, BoundedMemory};
 use crate::index::db::Db;
 
 /// 维度2: reinsert 的 active dup 复查必须在 IMMEDIATE tx 内——即便某条目在
@@ -224,4 +224,96 @@ fn test_tab_wrapped_superseded_entry_not_resurrected() {
     let md = std::fs::read_to_string(tmp.path().join("MEMORY.md")).unwrap();
     assert!(!md.contains("旧事实"), ".md 不得写回已被取代的旧事实: {md}");
     assert!(md.contains("新事实"));
+}
+
+#[test]
+fn split_multi_entry_inherits_supersedes_to_first_inserted_subentry() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db = Db::open_memory().unwrap();
+    db.init_schema().unwrap();
+    let bm = BoundedMemory::new(tmp.path(), &db, 2200, 1375);
+
+    db.conn()
+        .execute(
+            "INSERT INTO bounded_memory (target, content, created_at, updated_at, confidence, memory_type)
+             VALUES ('memory', '前驱旧事实', 100, 100, 'medium', 'atom')",
+            [],
+        )
+        .unwrap();
+    let pred_id = db.conn().last_insert_rowid();
+    // Sub-entry 0 already exists so it will be skipped; sub-entry 1 must inherit supersedes_id.
+    db.conn()
+        .execute(
+            "INSERT INTO bounded_memory (target, content, created_at, updated_at, confidence, memory_type)
+             VALUES ('memory', '重复首条', 101, 101, 'medium', 'atom')",
+            [],
+        )
+        .unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO bounded_memory (target, content, created_at, updated_at, confidence, memory_type, supersedes_id)
+             VALUES ('memory', '重复首条\n§\n新二条', 102, 102, 'high', 'atom', ?1)",
+            rusqlite::params![pred_id],
+        )
+        .unwrap();
+
+    bm.split_multi_entry_rows("memory").unwrap();
+
+    let inherited: Option<i64> = db
+        .conn()
+        .query_row(
+            "SELECT supersedes_id FROM bounded_memory WHERE content = '新二条'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(inherited, Some(pred_id));
+}
+
+#[test]
+fn split_multi_entry_tombstones_predecessor_when_all_subentries_skipped() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db = Db::open_memory().unwrap();
+    db.init_schema().unwrap();
+    let bm = BoundedMemory::new(tmp.path(), &db, 2200, 1375);
+
+    db.conn()
+        .execute(
+            "INSERT INTO bounded_memory (target, content, created_at, updated_at, confidence, memory_type)
+             VALUES ('memory', '旧前驱', 100, 100, 'medium', 'atom')",
+            [],
+        )
+        .unwrap();
+    let pred_id = db.conn().last_insert_rowid();
+    db.conn()
+        .execute(
+            "INSERT INTO bounded_memory (target, content, created_at, updated_at, confidence, memory_type)
+             VALUES ('memory', '已有A', 101, 101, 'medium', 'atom'),
+                    ('memory', '已有B', 102, 102, 'medium', 'atom')",
+            [],
+        )
+        .unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO bounded_memory (target, content, created_at, updated_at, confidence, memory_type, supersedes_id)
+             VALUES ('memory', '已有A\n§\n已有B', 103, 103, 'high', 'atom', ?1)",
+            rusqlite::params![pred_id],
+        )
+        .unwrap();
+
+    bm.split_multi_entry_rows("memory").unwrap();
+
+    let pred_sup: Option<i64> = db
+        .conn()
+        .query_row(
+            "SELECT supersedes_id FROM bounded_memory WHERE id = ?1",
+            rusqlite::params![pred_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        pred_sup,
+        Some(pred_id),
+        "predecessor must be tombstoned rather than revived when all sub-entries are skipped"
+    );
 }

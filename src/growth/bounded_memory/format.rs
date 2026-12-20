@@ -345,12 +345,21 @@ impl<'a> BoundedMemory<'a> {
         // 先读磁盘（plain read，无 flock，R1 安全；atomic_write temp+rename 保证读到完整
         // 旧/新文件，绝不撕裂），把内容仍出现在磁盘条目里的墓碑留到下一轮。读在事务外偏
         // 保守：磁盘只会失去被驱逐内容（flush 从 DB 重渲染，永不写回被驱逐内容），顶多
-        // 多留一轮墓碑，不会误清。文件缺失 ⇒ 盘面无被驱逐内容 ⇒ 全清。
-        let disk_entries: HashSet<String> = {
+        // 文件缺失 ⇒ 盘面无被驱逐内容 ⇒ 全清；其余 I/O 错误（权限/共享冲突等）
+        // 返回 None 并跳过本轮墓碑清理（fail-closed，避免误删墓碑重开复活竞态）。
+        let disk_entries: Option<HashSet<String>> = {
             let path = self.target_file("memory")?;
             match std::fs::read_to_string(&path) {
-                Ok(c) => split_entries(&extract_body(&c)).into_iter().collect(),
-                Err(_) => HashSet::new(),
+                Ok(c) => Some(split_entries(&extract_body(&c)).into_iter().collect()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(HashSet::new()),
+                Err(e) => {
+                    tracing::warn!(
+                        "prepare_sync_atoms_to_md: failed reading {}: {}; skipping tombstone purge this cycle",
+                        path.display(),
+                        e
+                    );
+                    None
+                }
             }
         };
 
@@ -359,29 +368,11 @@ impl<'a> BoundedMemory<'a> {
         let tx = self.db.immediate_tx()?;
 
         // 选择性清墓碑：内容仍在磁盘 → 保留（挡复活）；已离开磁盘 → 先 deref 指向它的
-        // 活行（FK 安全）再删除。本轮稍后新建的墓碑不在候选集，自然留到下一轮（一轮
-        // grace 是下限而非上限）。归一+trim 与 reconcile 的规范化条目比对同口径。
-        let tombstones: Vec<(i64, String)> = {
-            let mut stmt =
-                tx.prepare("SELECT id, content FROM bounded_memory WHERE supersedes_id = id")?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        };
-        for (id, content) in tombstones {
-            if disk_entries.contains(normalize_crlf(&content).trim()) {
-                continue;
-            }
-            tx.execute(
-                "UPDATE bounded_memory SET supersedes_id = NULL
-                 WHERE supersedes_id = ?1 AND id != ?1",
-                rusqlite::params![id],
-            )?;
-            tx.execute(
-                "DELETE FROM bounded_memory WHERE id = ?1 AND supersedes_id = id",
-                rusqlite::params![id],
-            )?;
+        // 活行（FK 安全）与清理残余实体（纵深防御）再删除。本轮稍后新建的墓碑不在候选集，
+        // 自然留到下一轮（一轮 grace 是下限而非上限）。归一+trim 与 reconcile 的规范化
+        // 条目比对同口径。
+        if let Some(ref disk_entries) = disk_entries {
+            purge_flushed_tombstones(&tx, disk_entries)?;
         }
 
         let mut manual_chars = 0usize;
@@ -405,34 +396,7 @@ impl<'a> BoundedMemory<'a> {
             }
         }
 
-        let atoms: Vec<(i64, String, bool)> = {
-            let mut stmt = tx.prepare(
-                "SELECT bm.id, bm.content,
-                        EXISTS (SELECT 1 FROM bounded_memory s WHERE s.supersedes_id = bm.id) AS is_superseded
-                 FROM bounded_memory bm
-                 WHERE bm.target = 'memory' AND COALESCE(bm.memory_type, 'manual') = 'atom'
-                   AND (bm.supersedes_id IS NULL OR bm.supersedes_id != bm.id)
-                   AND (bm.edited_at IS NULL
-                        OR EXISTS (SELECT 1 FROM bounded_memory s WHERE s.supersedes_id = bm.id))
-                 ORDER BY is_superseded DESC, bm.created_at ASC",
-            )?;
-            // E0597 陷阱：此 let-rows 绑定为 rusqlite 借用检查所必需——query_map
-            // 的结果借用 stmt，须先 collect 落地为 owned Vec 再离开 stmt 作用域；
-            // 改成块尾直接返回 collect 表达式会编译失败（E0597）。Sonar S1488
-            // （立即返回而非临时变量）在此为假阳性，勿"简化"掉该绑定。
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, bool>(2)?,
-                    ))
-                })?
-                // F10: 行解码失败上抛（与 render_md_from_db 同姿势）——静默丢行会让
-                // 该 atom 逃出淘汰核算。
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        };
+        let atoms = query_eviction_atoms(&tx)?;
 
         let evicted = self.evict_atoms_tx(&tx, &atoms, manual_chars, atom_budget, capacity)?;
         if manual_chars > capacity {
@@ -457,6 +421,61 @@ impl<'a> BoundedMemory<'a> {
         self.render_write_md_locked("memory")?;
         Ok(evicted)
     }
+}
+
+fn purge_flushed_tombstones(
+    tx: &rusqlite::Transaction<'_>,
+    disk_entries: &HashSet<String>,
+) -> anyhow::Result<()> {
+    let tombstones: Vec<(i64, String)> = {
+        let mut stmt =
+            tx.prepare("SELECT id, content FROM bounded_memory WHERE supersedes_id = id")?;
+        let mapped = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, content) in tombstones {
+        if disk_entries.contains(normalize_crlf(&content).trim()) {
+            continue;
+        }
+        tx.execute(
+            "UPDATE bounded_memory SET supersedes_id = NULL
+             WHERE supersedes_id = ?1 AND id != ?1",
+            rusqlite::params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM entities WHERE memory_atom_id = ?1",
+            rusqlite::params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM bounded_memory WHERE id = ?1 AND supersedes_id = id",
+            rusqlite::params![id],
+        )?;
+    }
+    Ok(())
+}
+
+fn query_eviction_atoms(
+    tx: &rusqlite::Transaction<'_>,
+) -> anyhow::Result<Vec<(i64, String, bool)>> {
+    let mut stmt = tx.prepare(
+        "SELECT bm.id, bm.content,
+                EXISTS (SELECT 1 FROM bounded_memory s WHERE s.supersedes_id = bm.id) AS is_superseded
+         FROM bounded_memory bm
+         WHERE bm.target = 'memory' AND COALESCE(bm.memory_type, 'manual') = 'atom'
+           AND (bm.supersedes_id IS NULL OR bm.supersedes_id != bm.id)
+           AND (bm.edited_at IS NULL
+                OR EXISTS (SELECT 1 FROM bounded_memory s WHERE s.supersedes_id = bm.id))
+         ORDER BY is_superseded DESC, bm.created_at ASC",
+    )?;
+    let mapped = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, bool>(2)?,
+        ))
+    })?;
+    // F10: 行解码失败上抛（与 render_md_from_db 同姿势）——静默丢行会让该 atom 逃出淘汰核算。
+    Ok(mapped.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 #[cfg(test)]

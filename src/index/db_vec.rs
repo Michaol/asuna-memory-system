@@ -61,18 +61,55 @@ impl Db {
                 embedding int8[{dim}] distance_metric=cosine
             );"
         );
+        let target_tag = format!("int8[{dim}]");
+        // 快路径：在 DEFERRED 读快照内确认两张 vec0 表均存在且维度/度量匹配，
+        // 无需每次打开 DB 都抢占 IMMEDIATE 写锁。
+        let already_ok = {
+            let rtx = rusqlite::Transaction::new_unchecked(
+                &self.conn,
+                rusqlite::TransactionBehavior::Deferred,
+            )?;
+            let vt: Option<String> = rtx
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='vec_turns'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let vbm: Option<String> = rtx
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='vec_bounded_memory'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let vt_ok = vt.as_deref().is_some_and(|sql| {
+                let norm = normalize_ddl(sql);
+                norm.contains(&target_tag) && norm.contains("distance_metric=cosine")
+            });
+            let vbm_ok = vbm.as_deref().is_some_and(|sql| {
+                let norm = normalize_ddl(sql);
+                !norm.contains("float32")
+                    && norm.contains(&target_tag)
+                    && norm.contains("distance_metric=cosine")
+            });
+            vt_ok && vbm_ok
+        };
+        if already_ok {
+            return Ok(());
+        }
+
         // D2-12: DROP+CREATE 包进单事务——中途失败不再留"表已删未重建"的半迁移态。
         let tx = self.immediate_tx()?;
         self.conn.execute_batch(&vec_turns_ddl)?;
         self.conn.execute_batch(&vec_bm_ddl)?;
 
-        let target_tag = format!("int8[{dim}]");
         // 表刚 CREATE IF NOT EXISTS，无行只可能是外部并发删除；真实读故障按 D2-13 上抛，
         // 不得静默跳过维度/度量校验。
         let vec_schema: Option<String> = self
             .conn
             .query_row(
-                "SELECT sql FROM sqlite_master WHERE name='vec_turns'",
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='vec_turns'",
                 [],
                 |r| r.get(0),
             )
@@ -98,7 +135,7 @@ impl Db {
         let vec_bm_schema: Option<String> = self
             .conn
             .query_row(
-                "SELECT sql FROM sqlite_master WHERE name='vec_bounded_memory'",
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='vec_bounded_memory'",
                 [],
                 |r| r.get(0),
             )

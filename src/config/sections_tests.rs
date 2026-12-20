@@ -1,4 +1,4 @@
-use super::*;
+use super::{EmbeddingConfig, LlmConfig};
 
 /// F1: a padded config model must not carry whitespace into the request
 /// body (same yardstick as base_url/api_key). Non-empty after trim, so

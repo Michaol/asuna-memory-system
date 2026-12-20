@@ -10,15 +10,15 @@
 
 ## 升级指南
 
-### 从 v3.0.0 升级到 v3.1.0
+### 从 v3.1.0 升级到 v3.1.1
 
-v3.1.0 是一次并发 + 构建正确性版本：新增**跨进程多写者支持**（同一 profile 上 1 个 gateway + N 个 MCP `serve` + CLI 命令真并发），修复**无 AVX 发布构建基线**（发布二进制不再内嵌无守卫 AVX2 C 代码、在无 AVX 的 CPU 上 SIGILL），并为 DashScope qwen3.7 模型调优**嵌入批量**。完整变更日志见 [HISTORY_ZH.md](HISTORY_ZH.md)。
+v3.1.1 是一次补丁修复版本，完成全量代码复核修复、并发与安全加固（有界记忆事务内校验、驱逐 tombstone 过滤、FTS5 FFI 泄漏修复、重建 preserve-fresh 与回填熔断、`doctor` 完整性 fail-closed、非 JSON `5xx` 脱敏）、Hermes 插件 `batch_id` / `503` 重试可靠性增强，并清零全部 38 项 SonarCloud 问题。完整变更日志见 [HISTORY_ZH.md](HISTORY_ZH.md)。
 
-**Breaking（必读）**：(1) v3.0.0 的 **1024 维锁定**仍然生效——`embedding.dimensions != 1024` 在加载时报错；迁移 pre-v3.0 向量索引时执行一次 `asuna-memory rebuild --full`。(2) **Overwrite 失败契约变更**：`save_session` / CLI import 现在事务外预写 JSONL、事务内 rename；预写/rename 失败会原子回滚 DB（残余的 rename 成功但 COMMIT 失败窗口由下次保存或 `rebuild --full` 抹平）。(3) **多写者版本下界**：同一 profile 的全部并发写进程必须 >= v3.1.0；新旧混跑不受多写者保证覆盖。(4) `/capture` 遇 SQLITE_BUSY/LOCKED 现在最多重试 2 次后返回 **503 Service Unavailable**（可重试），而非 500。(5) 沿用 v2.7.0：非空 `AMS_GATEWAY_API_KEY` 环境变量仍隐含启用 auth；回环调试如需关闭请显式设置 `AMS_GATEWAY_AUTH_ENABLED=false`。
+**Breaking（必读）**：v3.1.1 无新增破坏性变更。沿用 v3.1.0 / v3.0.0 / v2.7.0 须知：(1) v3.0.0 的 **1024 维锁定**仍然生效——`embedding.dimensions != 1024` 在加载时报错；迁移 pre-v3.0 向量索引时执行一次 `asuna-memory rebuild --full`。(2) **Overwrite 失败契约**：`save_session` / CLI import 事务外预写 JSONL、事务内 rename；预写/rename 失败会原子回滚 DB。(3) **多写者版本下界**：同一 profile 的全部并发写进程必须 >= v3.1.0。(4) `/capture` 遇 SQLITE_BUSY/LOCKED 最多重试 2 次后返回 **503 Service Unavailable**（可重试）。(5) 非空 `AMS_GATEWAY_API_KEY` 环境变量仍隐含启用 auth；回环调试如需关闭请显式设置 `AMS_GATEWAY_AUTH_ENABLED=false`。
 
-升级步骤：替换二进制；**无 schema 迁移**（`user_version = 6` 不变）；仅迁移 pre-v3.0 向量时才需 `asuna-memory rebuild --full`。网络文件系统仍被禁止（SQLite WAL）；并发写者须共享 `embedding.dimensions`。源码构建需要 Rust **1.89+**。
+升级步骤：替换二进制；**无 schema 迁移**（`user_version = 6` 不变）；从 v3.1.0 升级无需 `rebuild --full`（仅迁移 pre-v3.0 向量时执行）。网络文件系统仍被禁止（SQLite WAL）；并发写者须共享 `embedding.dimensions`。源码构建需要 Rust **1.89+**。
 
-更早版本（v3.0.0 及以前）的升级指南见 [HISTORY_ZH.md](HISTORY_ZH.md)。
+更早版本（v3.1.0 及以前）的升级指南见 [HISTORY_ZH.md](HISTORY_ZH.md)。
 
 ### 架构：Project Aegis
 
@@ -46,7 +46,7 @@ Project Aegis 是 6 层分层长期记忆系统（L0-L5），集成 axum HTTP RE
 🟢 **图谱增强（P8）**
 
 - 有界 BFS 图遍历——HTTP `/search`（多跳）+ `/graph/neighbors` 与 MCP `graph_neighbors` 访问节点上限 `10_000`（`MAX_VISITED_NODES` / `MAX_NEIGHBOR_VISITED`）；MCP `graph_path` 节点展开上限 `5_000`（`MAX_PATH_RESULTS`）
-- L1 原子自动生成 `mentions` / `supersedes` / `from_session` / `related_to` 关系
+- L1 原子自动生成 `mentions` / `supersedes` / `from_session` 关系
 
 🔵 **安全与存储完整性**
 
@@ -226,7 +226,7 @@ asuna-memory gateway --port 8765
 
 | 端点               | 方法 | 说明                                                |
 | ------------------ | ---- | --------------------------------------------------- |
-| `/health`          | GET  | 健康检查（`{"status":"ok","version":"3.1.0"}`）     |
+| `/health`          | GET  | 健康检查（`{"status":"ok","version":"3.1.1"}`）     |
 | `/stats`           | GET  | 数据库统计                                          |
 | `/capture`         | POST | 保存对话轮次                                        |
 | `/recall`          | POST | 渐进式披露检索（`L3->L4->L5->L2->L1->L0`）          |
@@ -269,7 +269,7 @@ docker build -t asuna-memory .
 # 容器内非 root 的 asuna 用户（uid 1000）无法写入——首跑 entrypoint doctor 即失败。
 mkdir -p ~/.asuna
 
-docker run -p 127.0.0.1:8765:8765 -v ~/.asuna:/home/asuna/.asuna \
+docker run --stop-timeout 40 -p 127.0.0.1:8765:8765 -v ~/.asuna:/home/asuna/.asuna \
   -e AMS_GATEWAY_BIND_HOST=0.0.0.0 -e AMS_GATEWAY_API_KEY=your-secret-key \
   asuna-memory
 ```

@@ -22,11 +22,21 @@ pub(super) fn append_jsonl_turns(
     header: &SessionHeader,
     turns: &[Turn],
 ) -> anyhow::Result<()> {
+    // Serialize before opening/creating the file so serialization errors never
+    // leave a 0-byte `.jsonl` file on disk (which blocks `rebuild --full` and
+    // stalls U5 legacy migration).
+    let header_line = serde_json::to_string(header)?;
+    let mut turn_lines = Vec::with_capacity(turns.len());
+    for turn in turns {
+        turn_lines.push(serde_json::to_string(turn)?);
+    }
+
     // Ensure parent directory exists (W2 fix)
     if let Some(parent) = jsonl_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
 
+    let existed = jsonl_path.exists();
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -36,8 +46,18 @@ pub(super) fn append_jsonl_turns(
     // write_all/sync_all 中途失败（ENOSPC/EIO）会留下半行 JSON：下次 Append 因
     // len>0 不写 header，新行拼接残行 → 整会话文件永久损坏（read_session 任一
     // 坏行即整文件 Err，会话在 rebuild/迁移/清理永久缺席且不自愈）。失败时
-    // best-effort 截回 pre_len 回滚部分追加，保持 W3“失败批次不留痕”契约。
-    let pre_len = file.metadata()?.len();
+    // best-effort 截回 pre_len 回滚部分追加；若本次新建空文件（!existed && pre_len == 0），
+    // 先 drop 句柄（Windows 必需）再删除，避免残留 0 字节文件阻断 rebuild --full。
+    let pre_len = match file.metadata() {
+        Ok(md) => md.len(),
+        Err(e) => {
+            if !existed {
+                drop(file);
+                let _ = std::fs::remove_file(jsonl_path);
+            }
+            return Err(e.into());
+        }
+    };
     // C7: 上次追加若被 SIGKILL/掉电打断，文件可能以半行 JSON 结尾。直接追加会把
     // 新行拼到残行上，而 read_session 任一坏行即整文件 Err → 整会话永久损坏且
     // 不自愈（每次追加加深损坏）。追加前截回最后一个完整行。
@@ -46,17 +66,23 @@ pub(super) fn append_jsonl_turns(
     // Check file size AFTER opening (avoids TOCTOU race between exists() and open());
     // propagate metadata() failure rather than silently appending a duplicate header.
     if pre_len == 0 {
-        buf.push_str(&serde_json::to_string(header)?);
+        buf.push_str(&header_line);
         buf.push('\n');
     } else if needs_leading_newline {
         // W6: 末行是完整 Turn 但缺结尾换行——补一个换行，不截断内容。
         buf.push('\n');
     }
-    for turn in turns {
-        buf.push_str(&serde_json::to_string(turn)?);
+    for line in turn_lines {
+        buf.push_str(&line);
         buf.push('\n');
     }
-    write_all_or_rollback(&mut file, pre_len, buf.as_bytes(), jsonl_path)?;
+    if let Err(e) = write_all_or_rollback(&mut file, pre_len, buf.as_bytes(), jsonl_path) {
+        if pre_len == 0 && !existed {
+            drop(file);
+            let _ = std::fs::remove_file(jsonl_path);
+        }
+        return Err(e.into());
+    }
 
     Ok(())
 }

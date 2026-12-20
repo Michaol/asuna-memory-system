@@ -154,8 +154,8 @@ impl Db {
             1,
             rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
             move |ctx| {
-                let text = ctx.get::<String>(0)?;
-                Ok(crate::util::text::tokenize_chinese(&text))
+                let text = ctx.get::<Option<String>>(0)?;
+                Ok(text.map(|t| crate::util::text::tokenize_chinese(&t)))
             },
         )?;
         Ok(())
@@ -186,32 +186,67 @@ impl Db {
         const CURRENT_SCHEMA_VERSION: i32 = 6;
         const JIEBA_011_SCHEMA_VERSION: i32 = 6;
 
-        // D2-13: 版本/触发器计数读失败必须上抛——unwrap_or(0) 会把读故障伪装成
-        // 旧库（空跑迁移）或触发器齐全（跳过修复）。
-        // W19: 检测（含 legacy FTS DROP）+ SCHEMA_SQL + 触发器 + P3/P8/v26 迁移 +
-        // FTS 重建 + user_version 全部在同一 IMMEDIATE 事务内——任一步失败整体
-        // 回滚，不再留下"旧 FTS 已删、新 FTS 未建"的半迁移态。
-        let tx = self.immediate_tx()?;
-        let user_version: i32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        // 在 SCHEMA_SQL 执行前检测 FTS 表是否已存在，以精确区分：
-        // - 全新空库（user_version == 0 && !had_existing_fts）：无需重建
-        // - v2.4-v2.7.1 历史库（user_version == 0 && had_existing_fts）：必须重建！
-        let had_existing_fts = Self::has_existing_fts_tables(&tx)?;
-        let legacy_fts_migrated = Self::detect_old_fts_architecture(&tx)?;
-        let tokenizer_upgraded =
-            user_version < JIEBA_011_SCHEMA_VERSION && (user_version > 0 || had_existing_fts);
-        let needs_fts_rebuild = legacy_fts_migrated || tokenizer_upgraded;
-        let trigger_count: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN \
-             ('turns_ai','turns_ad','turns_au','bounded_memory_ai','bounded_memory_ad','bounded_memory_au')",
-            [],
-            |r| r.get(0),
-        )?;
+        // 快路径：先在 DEFERRED 只读快照内检查版本、触发器与 legacy FTS DDL，
+        // 已是最新健康的库直接跳过 IMMEDIATE 写事务，减少多写者启动锁争用。
+        let needs_write_check = {
+            let rtx = rusqlite::Transaction::new_unchecked(
+                &self.conn,
+                rusqlite::TransactionBehavior::Deferred,
+            )?;
+            let uv: i32 = rtx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            let tc: i64 = rtx.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN \
+                 ('turns_ai','turns_ad','turns_au','bounded_memory_ai','bounded_memory_ad','bounded_memory_au')",
+                [],
+                |r| r.get(0),
+            )?;
+            let has_legacy_fts: bool = rtx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM sqlite_master
+                    WHERE type='table'
+                      AND (
+                        (name='turns_fts' AND (sql LIKE '%content=turns%' OR sql LIKE '%content=''turns''%' OR sql LIKE '%unicode61%'))
+                        OR (name='bounded_memory_fts' AND sql LIKE '%unicode61%')
+                      )
+                 )",
+                [],
+                |r| r.get(0),
+            )?;
+            uv < CURRENT_SCHEMA_VERSION || tc < 6 || has_legacy_fts
+        };
 
-        if user_version < CURRENT_SCHEMA_VERSION || needs_fts_rebuild || trigger_count < 6 {
-            Self::apply_schema_and_migrations(&tx, needs_fts_rebuild, CURRENT_SCHEMA_VERSION)?;
-        }
-        tx.commit()?;
+        let needs_fts_rebuild = if needs_write_check {
+            // D2-13: 版本/触发器计数读失败必须上抛——unwrap_or(0) 会把读故障伪装成
+            // 旧库（空跑迁移）或触发器齐全（跳过修复）。
+            // W19: 检测（含 legacy FTS DROP）+ SCHEMA_SQL + 触发器 + P3/P8/v26 迁移 +
+            // FTS 重建 + user_version 全部在同一 IMMEDIATE 事务内——任一步失败整体
+            // 回滚，不再留下"旧 FTS 已删、新 FTS 未建"的半迁移态。
+            let tx = self.immediate_tx()?;
+            let user_version: i32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            // 在 SCHEMA_SQL 执行前检测 FTS 表是否已存在，以精确区分：
+            // - 全新空库（user_version == 0 && !had_existing_fts）：无需重建
+            // - v2.4-v2.7.1 历史库（user_version == 0 && had_existing_fts）：必须重建！
+            let had_existing_fts = Self::has_existing_fts_tables(&tx)?;
+            let legacy_fts_migrated = Self::detect_old_fts_architecture(&tx)?;
+            let tokenizer_upgraded =
+                user_version < JIEBA_011_SCHEMA_VERSION && (user_version > 0 || had_existing_fts);
+            let rebuild = legacy_fts_migrated || tokenizer_upgraded;
+            let trigger_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN \
+                 ('turns_ai','turns_ad','turns_au','bounded_memory_ai','bounded_memory_ad','bounded_memory_au')",
+                [],
+                |r| r.get(0),
+            )?;
+
+            if user_version < CURRENT_SCHEMA_VERSION || rebuild || trigger_count < 6 {
+                let target_version = user_version.max(CURRENT_SCHEMA_VERSION);
+                Self::apply_schema_and_migrations(&tx, rebuild, target_version)?;
+            }
+            tx.commit()?;
+            rebuild
+        } else {
+            false
+        };
 
         // 当 needs_fts_rebuild 为 true 时，两张 FTS 表已在 apply_schema_and_migrations
         // 的同一事务内随 user_version 原子重建完毕；仅在 false 时做常规行数偏差自愈。

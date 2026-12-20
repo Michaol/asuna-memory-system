@@ -1,4 +1,4 @@
-use super::*;
+use super::{flag_unsafe_turn, log_action};
 
 #[test]
 fn test_log_action() {

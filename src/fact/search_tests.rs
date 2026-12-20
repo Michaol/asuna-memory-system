@@ -1,4 +1,4 @@
-use super::*;
+use super::{search_sessions, search_sessions_with_vec, Db, SearchMode, SearchParams, VectorStore};
 
 fn setup_test_data(db: &Db) {
     db.conn()

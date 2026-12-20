@@ -1,4 +1,4 @@
-use super::*;
+use super::{has_entry_separator, BoundedMemory};
 use crate::index::db::Db;
 
 /// F10: 驱逐候选查询的行解码失败必须上抛，不能静默丢行——被丢的 atom
@@ -66,4 +66,47 @@ fn test_has_entry_separator_rejects_crlf_variants() {
     // 合法中缀 § 与干净内容不受影响
     assert!(!has_entry_separator("see §5 fine"));
     assert!(!has_entry_separator("干净原子"));
+}
+
+#[test]
+fn prepare_sync_atoms_skips_tombstone_purge_on_non_not_found_read_error() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = Db::open_memory().unwrap();
+    db.init_schema().unwrap();
+    let bm = BoundedMemory::new(dir.path(), &db, 2200, 1375);
+
+    db.conn()
+        .execute(
+            "INSERT INTO bounded_memory (target, content, created_at, updated_at, confidence, memory_type)
+             VALUES ('memory', 'tombstoned atom', 100, 100, 'medium', 'atom')",
+            [],
+        )
+        .unwrap();
+    let tomb_id = db.conn().last_insert_rowid();
+    db.conn()
+        .execute(
+            "UPDATE bounded_memory SET supersedes_id = ?1 WHERE id = ?1",
+            rusqlite::params![tomb_id],
+        )
+        .unwrap();
+
+    // Place a directory at MEMORY.md so read_to_string fails with a non-NotFound I/O error.
+    let md_path = dir.path().join("MEMORY.md");
+    std::fs::create_dir_all(&md_path).unwrap();
+
+    let (_evicted, mut pending) = bm.prepare_sync_atoms_to_md().unwrap();
+    pending.flushed = true;
+
+    let still_exists: bool = db
+        .conn()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM bounded_memory WHERE id = ?1 AND supersedes_id = id)",
+            rusqlite::params![tomb_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        still_exists,
+        "tombstone must be preserved when MEMORY.md read fails with non-NotFound error"
+    );
 }

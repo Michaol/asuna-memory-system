@@ -143,3 +143,49 @@ fn l2_mirror_liveness_query_failure_fails_closed() {
         "verified live row must still get its mirror"
     );
 }
+
+#[test]
+fn retain_live_stored_excludes_eviction_tombstones() {
+    let db = Db::open_memory().unwrap();
+    db.init_schema().unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO bounded_memory (target, content, created_at, updated_at, confidence, memory_type)
+             VALUES ('memory', 'live atom', 1000, 1000, 'high', 'atom')",
+            [],
+        )
+        .unwrap();
+    let live_id = db.conn().last_insert_rowid();
+    db.conn()
+        .execute(
+            "INSERT INTO bounded_memory (target, content, created_at, updated_at, confidence, memory_type)
+             VALUES ('memory', 'evicted tombstone', 1001, 1001, 'medium', 'atom')",
+            [],
+        )
+        .unwrap();
+    let tomb_id = db.conn().last_insert_rowid();
+    db.conn()
+        .execute(
+            "UPDATE bounded_memory SET supersedes_id = ?1 WHERE id = ?1",
+            rusqlite::params![tomb_id],
+        )
+        .unwrap();
+
+    let stored = vec![
+        StoredAtom {
+            id: live_id,
+            source_index: 0,
+            embedding: vec![1.0, 0.0],
+            supersedes_id: None,
+        },
+        StoredAtom {
+            id: tomb_id,
+            source_index: 1,
+            embedding: vec![0.0, 1.0],
+            supersedes_id: None,
+        },
+    ];
+    let retained = retain_live_stored(&db, stored);
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].id, live_id);
+}

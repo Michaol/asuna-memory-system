@@ -193,6 +193,8 @@ pub fn is_retryable_io_error(io: &std::io::Error) -> bool {
             | std::io::ErrorKind::ConnectionAborted
             | std::io::ErrorKind::ConnectionRefused
             | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::Interrupted
     )
 }
 

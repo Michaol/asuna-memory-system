@@ -1,4 +1,4 @@
-# AMS (asuna-memory) v3.1.0 — AI Agent Execution Script
+# AMS (asuna-memory) v3.1.1 — AI Agent Execution Script
 
 **Reader:** an AI agent with shell access, no prior knowledge. **Goal:** install AMS, configure, start, verify. This is your only execution script: run steps in order, verify each, continue on PASS only; FAIL -> §7. All names/paths/ports/env vars are literal.
 
@@ -6,7 +6,7 @@ Data root: `~/.asuna` (Linux/macOS), `%USERPROFILE%\.asuna` (Windows). Binary: `
 
 **Shell convention:** all commands are bash. PowerShell equivalents: `curl -s <url>` -> `curl.exe -s <url>`; `VAR=value cmd` -> `$env:VAR='value'` then `cmd`; background/detach -> `Start-Process` (§5.2).
 
-**Release status:** `v3.1.0` adds cross-process multi-writer support (1 gateway + N MCP `serve` + CLI per profile) and fixes the no-AVX release build baseline; embeddings remain locked to **1024-dim online APIs** (with keyword-only fallback when unconfigured). Release archives ship the binary plus `NOTICE.md` and `LICENSES/`, verified with `SHA256SUMS.txt`. Version expectations below still accept `<X>` = the exact version printed by your binary (`3.1.0` for this checkout).
+**Release status:** `v3.1.1` is a bug-fix, concurrency/security hardening, Hermes capture-retry, and SonarQube-clean patch release on top of `v3.1.0` (cross-process multi-writer support: 1 gateway + N MCP `serve` + CLI per profile, and the no-AVX release build baseline). No schema migration (`user_version = 6` unchanged); embeddings remain locked to **1024-dim online APIs** (with keyword-only fallback when unconfigured). Release archives ship the binary plus `NOTICE.md` and `LICENSES/`, verified with `SHA256SUMS.txt`. Version expectations below still accept `<X>` = the exact version printed by your binary (`3.1.1` for this checkout).
 
 ## 1 Prerequisites
 
@@ -16,6 +16,7 @@ Data root: `~/.asuna` (Linux/macOS), `%USERPROFILE%\.asuna` (Windows). Binary: `
 | git | `git --version` | prints version | source build (§2.2) **and** Docker route (§5.3) |
 | curl | `curl --version` | prints version | any route |
 | Docker | `docker --version` | prints version | Docker route |
+| Python 3 + pip | `python3 --version && python3 -m pip --version` | Python >= 3.9 | Hermes plugin only (§8.6) |
 | disk | `df -h ~` | >= 100 MB (binary); ~4 GB if building from source | SQLite bundled, no local model weights |
 
 ## 2 Install — pick one route
@@ -34,18 +35,27 @@ Base URL `https://github.com/Michaol/asuna-memory-system/releases/latest/downloa
 Also published: `SHA256SUMS.txt` for checksum verification.
 
 ```bash
+# Pick the archive matching your platform from the table above (example: linux-x64)
 mkdir -p ~/ams && cd ~/ams
-curl -sL https://github.com/Michaol/asuna-memory-system/releases/latest/download/asuna-memory-linux-x64.tar.gz | tar xz
+ASSET=asuna-memory-linux-x64.tar.gz
+BASE=https://github.com/Michaol/asuna-memory-system/releases/latest/download
+curl -sLO "$BASE/$ASSET" && curl -sLO "$BASE/SHA256SUMS.txt"
+sha256sum -c --ignore-missing SHA256SUMS.txt   # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS.txt
+tar xzf "$ASSET"
 ```
 
 Windows PowerShell (`%USERPROFILE%\ams`):
 
 ```powershell
 New-Item -ItemType Directory -Force $HOME\ams | Out-Null; Set-Location $HOME\ams
-Invoke-WebRequest <zip url> -OutFile ams.zip; Expand-Archive ams.zip . -Force
+$base = 'https://github.com/Michaol/asuna-memory-system/releases/latest/download'
+Invoke-WebRequest "$base/asuna-memory-windows-x64.zip" -OutFile asuna-memory-windows-x64.zip
+Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
+Get-FileHash asuna-memory-windows-x64.zip -Algorithm SHA256   # compare with line in SHA256SUMS.txt
+Expand-Archive asuna-memory-windows-x64.zip . -Force
 ```
 
-**Verify:** `./asuna-memory --version` -> `asuna-memory 3.1.0` (record exact `<X>`).
+**Verify:** `./asuna-memory --version` -> `asuna-memory 3.1.1` (record exact `<X>`).
 
 **Put the binary on PATH — REQUIRED before continuing:**
 
@@ -64,8 +74,10 @@ $env:PATH = "$HOME\ams;$env:PATH"
 ```bash
 git clone https://github.com/Michaol/asuna-memory-system.git
 cd asuna-memory-system && cargo build --locked --release --bin asuna-memory
-./target/release/asuna-memory --version   # must print: asuna-memory 3.1.0
+./target/release/asuna-memory --version   # must print: asuna-memory 3.1.1
 ```
+
+On Linux x86_64 distros whose GCC defaults to `x86-64-v3` (e.g. Ubuntu 26.04+), prefix `CFLAGS_x86_64_unknown_linux_gnu="-march=x86-64"` if targeting CPUs without AVX.
 
 Add `$PWD/target/release` to `PATH` and verify `asuna-memory --version`.
 
@@ -98,7 +110,7 @@ Embedding API failures retry at most **3 attempts** per batch (sleeps `1s`, `2s`
 
 | Var | Effect |
 |---|---|
-| `AMS_GATEWAY_API_KEY` | fills `gateway.api_key` (trimmed); **non-empty key enables auth** unless `AMS_GATEWAY_AUTH_ENABLED=false` |
+| `AMS_GATEWAY_API_KEY` | fills `gateway.api_key` (trimmed); **non-empty env key enables auth** unless `AMS_GATEWAY_AUTH_ENABLED=false` (if `gateway.api_key` is set only in `config.json` with `auth_enabled: false`, a startup warning is logged and auth stays off on loopback) |
 | `AMS_GATEWAY_AUTH_ENABLED` | `true`/`1` on, `false`/`0` off (outranks key implication), other -> warn+ignore |
 | `AMS_GATEWAY_BIND_HOST` | fills empty `gateway.bind_host`; blank/absent -> `127.0.0.1`; non-loopback without auth+key refuses startup |
 | `AMS_LLM_BASE_URL` / `AMS_LLM_API_KEY` / `AMS_LLM_MODEL` | fill `llm.*` (with `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `OPENAI_MODEL` fallbacks; `OPENAI_API_KEY` disabled when a custom base URL is set — config.json `llm.base_url` or `AMS_LLM_BASE_URL`; built-in default model `"deepseek-v3"`) |
@@ -106,7 +118,27 @@ Embedding API failures retry at most **3 attempts** per batch (sleeps `1s`, `2s`
 | `RUST_LOG` | log filter (default `info`); logs -> **stderr** (stdio-safe) |
 | `AMS_GATEWAY_PORT` | **Docker entrypoint only** (§5.3), not read directly by the binary |
 
-### 4.2 Example: Online 1024-dim embeddings + LLM
+### 4.2 Full `config.json` schema (all sections & defaults)
+
+Every key is optional (`#[serde(default)]`). Verified against `src/config/{mod.rs, sections.rs, gateway.rs}`:
+
+| Section | Keys & defaults (validation constraints) |
+|---|---|
+| *(top-level)* | `data_dir`: `"~/.asuna"` (non-blank); `profile_id`: `"default"` |
+| `conversation` | `preview_length`: `200` (`>=1`) |
+| `memory` | `memory_char_limit`: `2200` (`>=1`); `user_char_limit`: `1375` (`>=1`); `security_scan`: `true`; `atom_capacity_ratio`: `0.3` (`0.0..=1.0`) |
+| `search` | `default_top_k`: `5` (`>=1`); `search_mode`: `"hybrid"` (`"hybrid"` \| `"semantic"` \| `"keyword"`) |
+| `embedding` | `dimensions`: `1024` (**locked**); `batch_size`: `32` (`1..=1024`, DashScope auto-clamped); `api_url`: `""`; `api_key`: `""`; `api_model`: `""`; `api_format`: `""` |
+| `graph` | `enabled`: `true`; `remind_on_save`: `true` |
+| `pipeline` | `enable_extraction`: `true`; `every_n_turns`: `5` |
+| `admission` | `enabled`: `true`; `threshold`: `0.6` (`0.0..=1.0`); `weights`: `[0.3, 0.2, 0.2, 0.2, 0.1]` (5 non-negative finite weights, sum `> 0`) |
+| `recall` | `token_budget`: `2000` (`>=1`) |
+| `scenarios` *(L2, opt-in)* | `enabled`: `false`; `similarity_threshold`: `0.8` (`-1.0..=1.0`); `min_cluster_size`: `2` (`>=2`); `max_scenarios`: `50` (`>=1`) |
+| `persona` *(L3–L5 cycle)* | `trigger_every_n`: `10` (`0` disables consolidation) |
+| `llm` | `base_url`: `""`; `api_key`: `""`; `model`: `""` (resolves to `"deepseek-v3"` when unset) |
+| `gateway` | `auth_enabled`: `false`; `api_key`: `""`; `bind_host`: `""` (resolves to `"127.0.0.1"`); `cors_origins`: `[]` |
+
+### 4.3 Example: Online 1024-dim embeddings + LLM
 
 ```json
 {
@@ -136,6 +168,19 @@ asuna-memory serve
 
 JSON-RPC 2.0 over newline-delimited stdio (`initialize` -> `notifications/initialized` -> `tools/list` / `tools/call` / `ping`). Strict validation returns `-32700` on invalid UTF-8 or malformed JSON, `-32600` on invalid envelope/`jsonrpc` or float `id`, and `-32602` on invalid params; `notifications/initialized` stays silent only when `id` is absent/`null` (a non-null `id` returns `-32601`).
 
+Standard MCP client config snippet (add `"--profile", "<id>"` or `"--config", "<path>"` to `args` if needed):
+
+```json
+{
+  "mcpServers": {
+    "asuna-memory": {
+      "command": "asuna-memory",
+      "args": ["serve"]
+    }
+  }
+}
+```
+
 ### 5.2 HTTP gateway
 
 ```bash
@@ -153,6 +198,18 @@ git clone https://github.com/Michaol/asuna-memory-system.git
 cd asuna-memory-system/hermes-plugin && AMS_GATEWAY_API_KEY=your-secret-key docker compose up -d --build
 ```
 
+Standalone `docker run` (pre-create `~/.asuna` first — otherwise `dockerd` creates it as `root` and the container user `uid 1000` cannot write; `--stop-timeout 40` matches `stop_grace_period: 40s`):
+
+```bash
+mkdir -p ~/.asuna
+docker run -d --name ams-gateway --stop-timeout 40 \
+  -p 127.0.0.1:8765:8765 \
+  -v ~/.asuna:/home/asuna/.asuna \
+  -e AMS_GATEWAY_BIND_HOST=0.0.0.0 \
+  -e AMS_GATEWAY_API_KEY=your-secret-key \
+  asuna-memory
+```
+
 Entrypoint extracts `--config` / `--profile` (both space and `=` forms) and forwards them to the pre-start `asuna-memory doctor` check, then starts `asuna-memory gateway --port "${AMS_GATEWAY_PORT:-8765}"`, forwarding extra `docker run` args; a caller-supplied `--port` replaces the injected default (clap rejects a duplicate `--port`). The runtime image ships `/app/NOTICE.md` and `/app/LICENSES/`.
 
 ## 6 Verify — all must PASS
@@ -161,7 +218,7 @@ Entrypoint extracts `--config` / `--profile` (both space and `=` forms) and forw
 
 | Line (literal prefix) | Healthy value (fail action) |
 |---|---|
-| `版本:` | `v<X>` (`v3.1.0`) |
+| `版本:` | `v<X>` (`v3.1.1`) |
 | `完整性检查:` | `OK` |
 | `外键约束:` | `ON` |
 | `嵌入后端:` | `无（纯关键词模式）` or `API (<url> / <model>, format=<fmt>, dim=1024)` |
@@ -173,7 +230,7 @@ Entrypoint extracts `--config` / `--profile` (both space and `=` forms) and forw
 
 ### 6.2 `/health`
 
-`curl -s http://127.0.0.1:8765/health` -> `{"status":"ok","version":"3.1.0"}`.
+`curl -s http://127.0.0.1:8765/health` -> `{"status":"ok","version":"3.1.1"}`.
 
 ### 6.3 Capture -> recall smoke
 
@@ -208,16 +265,16 @@ curl -s -X POST http://127.0.0.1:8765/recall -H 'content-type: application/json'
 
 ## 8 Reference
 
-### 8.1 HTTP endpoints (auth on all except `/health`; errors return JSON `{"error":...}` via typed `ApiError`)
+### 8.1 HTTP endpoints (auth on all except `/health`; errors return JSON `{"error":...}` via typed `ApiError`; non-JSON `5xx` bodies are redacted to `{"error":"internal server error"}`)
 
 | Route | Semantics |
 |---|---|
-| `GET /health` | `{"status":"ok","version":"3.1.0"}` |
+| `GET /health` | `{"status":"ok","version":"3.1.1"}` |
 | `GET /stats` | `{sessions,turns,vectors,entities,relations}` |
-| `POST /capture` | `{session_id,turns:[{role,content,timestamp?}],batch_id?}` -> `{status,turns_saved}` (appends turns; lock-free pre-embedding). Optional `batch_id` (<=255 chars, no control chars) is an idempotency key: a same-`(session_id,batch_id)` retry returns the first stored `turns_saved` without re-appending; absent -> normal append (backward-compatible) |
+| `POST /capture` | `{session_id,turns:[{role,content,timestamp?}],batch_id?}` -> `{status,turns_saved}` (appends turns; lock-free pre-embedding). `timestamp` accepts epoch-ms int or ISO 8601 string (omit for `now`; explicit `null` -> `400`). Optional `batch_id` (<=255 chars, no control chars) is an idempotency key: a same-`(session_id,batch_id)` retry returns the first stored `turns_saved` without re-appending; absent -> normal append (backward-compatible) |
 | `POST /recall` | `{query,top_k<=50 (default 10),max_tokens (clamped to 1_000_000),after,before,last_days}` -> `{memories,context,truncated}`; `top_k=0` or `max_tokens=0` -> skips DB/embedder and returns strictly empty (`memories:[]`, `context:""`, `truncated:false` — no L3-L5 either), and validation runs first so an invalid `after`/`before` still returns `400`; pre-embeds off lock |
 | `GET /recall/*node_id` | offloaded text by wildcard id (handles `/` unencoded; `400` invalid id, `404` missing) |
-| `POST /search` | text `{query,mode:hybrid/semantic/keyword,top_k<=50 (default 10),role,after,before,last_days}` or multi-hop `{entity,max_hops<=10,relation_filter (<=1000 chars),top_k<=50 (default 10)}` -> `{results,query_type,entity,max_hops,status,truncated}` (`truncated:true` iff BFS visited-set hit the `10_000`-node cap — partial results, server also warns); `relation_filter` >1000 chars -> `400`; explicit `top_k` applies to multi-hop too; `semantic` mode without an embedder returns empty without locking the DB; invalid `role` -> `400`; whitespace-only `entity` falls back to text search; `entity`+`query` both non-empty -> multi-hop wins (`query` ignored, warn logged) |
+| `POST /search` | text `{query,mode:hybrid/semantic/keyword,top_k<=50 (default 10),role,after,before,last_days}` or multi-hop `{entity,max_hops<=10,relation_filter (<=1000 chars),top_k<=50 (default 10)}` -> `{results,query_type,entity,max_hops,status,truncated}` (`truncated:true` iff BFS visited-set hit the `10_000`-node cap — partial results, server also warns); deterministic tie-breaker `(created_at DESC, id DESC)`; `sqlite-vec` KNN `top_k` capped at `4096`; `relation_filter` >1000 chars -> `400`; explicit `top_k` applies to multi-hop too; `semantic` mode without an embedder returns `500` (`"search failed: 语义搜索需要嵌入引擎"`) without locking the DB; invalid `role` -> `400`; whitespace-only `entity` falls back to text search; `entity`+`query` both non-empty -> multi-hop wins (`query` ignored, warn logged) |
 | `GET /persona` | `USER.md -> persona.md -> DB` (a comment-header-only `USER.md` falls through to `persona.md` -> DB); async `tokio::fs` |
 | `POST /offload` | `{task_id,content}` -> `{node_id,bytes_stored}` (`400` scan reject/bad task_id/bad JSON shape) |
 | `POST /graph/assert` | `{subject,predicate,object,confidence?}` (`confidence` accepts JSON number or string in `0.0..=1.0`; security scanned); response reflects resolved entity canonicals |
@@ -234,17 +291,17 @@ Graph gate: when `graph.enabled = false`, `/graph/assert`, `/graph/neighbors`, a
 
 | Tool | Notes |
 |---|---|
-| **save_session**(`session_id`,`turns`) | replaces same `session_id` & remaps graph `source_turn` refs; `profile` if sent must match server profile |
+| **save_session**(`session_id`,`turns`) | `turns` `1..=1000` (each requires ISO 8601 `timestamp`, `role`, `content`); replaces same `session_id` & remaps graph `source_turn` refs; `profile` if sent must match server profile; includes `graph_pending` reminder when `graph.enabled && graph.remind_on_save` |
 | **search_sessions**(`query`) | strict `search_mode` (`hybrid`/`semantic`/`keyword`), `top_k<=50`, `time_range`, `role` |
 | **memory_write**(`target`,`content`) | `memory`/`user`, single entry (no `\n§\n`), security scan + dup check + capacity guard |
 | **memory_update**(`target`,`old_text`,`new_text`) | literal substring replacement; de-indexes stale vector & preserves schema |
 | **memory_remove**(`target`,`old_text`) | removes matching rows (incl. superseded) and cleans vector/entity refs |
 | **memory_read**(`target`) | full file incl. header |
 | **user_profile**(`action`) | alias for `target="user"` (`read`/`write`/`update`/`remove`) |
-| rebuild_index() | async JSONL -> DB rebuild |
+| rebuild_index() | async JSONL -> DB rebuild (joins background thread cleanly on server shutdown) |
 | rebuild_status() | progress JSON |
 | **memory_provenance**(`target`) | session source verification |
-| **graph_assert**(`triples`) | max 200/batch, max 1000 chars/field, security scanned, MAX confidence |
+| **graph_assert**(`triples`) | `1..=200`/batch, max 1000 chars/field, security scanned, MAX confidence |
 | **graph_neighbors**(`entity`) | non-blank `entity`, `hops` 1..=5, `direction` out/in/both, `rel_type` <= 1000 chars, `limit` 1..=200 |
 | **graph_path**(`src`,`dst`) | non-blank `src`/`dst`, `max_hops` 1..=10, bounded BFS (`MAX_PATH_RESULTS = 5_000` node expansions); result carries `truncated` — `found:false` with `truncated:true` means the search was cut short, **not** that no path exists |
 | **graph_link_entity**(`from`,`to`) | irreversible alias merge, security scanned |
@@ -254,15 +311,21 @@ Graph gate: when `graph.enabled = false`, `/graph/assert`, `/graph/neighbors`, a
 
 ### 8.3 Recall & pipeline
 
-- **Retrieval order**: `L3 persona` (DB `target='user'` multi-row concat fallback + `1200`-char ceiling + 40% share cap when `budget >= 200`) -> `L4 mental-models` (fresh < 7d) -> `L5 intent` (fresh < 7d) -> `L2 scenarios` (with `updated_at` time window) -> `L1 atoms` (**hybrid** `bounded_memory_fts` + `vec_bounded_memory` RRF with `0.75` cosine distance threshold) -> `L0 turns` (`turns_fts` multi-word AND/OR fallback, `LIKE` fallback for punctuation-only queries). Each layer degrades to warn + empty on its own query/IO failure, so `/recall` never fails wholesale over a single layer (L0 included, A4).
+- **Retrieval order**: `L3 persona` (DB `target='user'` multi-row concat first -> `persona.md` -> `USER.md`, with `1200`-char ceiling + 40% share cap when `budget >= 200`; opposite of `GET /persona`, which checks `USER.md -> persona.md -> DB`) -> `L4 mental-models` (fresh < 7d) -> `L5 intent` (fresh < 7d) -> `L2 scenarios` (with `updated_at` time window) -> `L1 atoms` (**hybrid** `bounded_memory_fts` + `vec_bounded_memory` RRF with `0.75` cosine distance threshold) -> `L0 turns` (`turns_fts` multi-word AND/OR fallback, `LIKE` fallback for punctuation-only queries). Each layer degrades to warn + empty on its own query/IO failure, so `/recall` never fails wholesale over a single layer (L0 included, A4).
 - **Post-session pipeline**: gated by `pipeline.enable_extraction && graph.enabled` -> Phase 1 reads JSONL full turns lock-free (4000-char cap + containment check + DB preview fallback) -> Phase 2 extracts L1 atoms (XML delimited) -> Phase 3a/3b/3c split-lock store + batched JSON admission (`score_batch`) + deferred atomic `MEMORY.md` flush -> L2 clustering reusing Phase 3 atom embeddings -> L3/L4/L5 consolidation (batched `generate_all` / `predict_all` with per-doc fallback & single-flight lock; L2–L5 security scanned).
 - **L2–L5 opt-in gates** (`pipeline/mod.rs`): L2 clustering runs only when `scenarios.enabled` (default **false**); L3/L4/L5 consolidation requires `scenarios.enabled && persona.trigger_every_n > 0` (default `10`; `0` disables the cycle). With stock defaults the pipeline stores L1 only — recall surfaces whatever documents already exist; nothing L2–L5 is generated out of the box.
 
 ### 8.4 CLI
 
 ```bash
-doctor [--verbose|--fix|--split-entries]   # exits non-zero on diagnostic errors
-search <query> [--top-k 5] [--mode keyword|semantic|hybrid (default keyword; aliases vector=semantic, fts=keyword; unknown value -> error)] [--role r] [--after|--before RFC3339|--last-days N]   # rejects empty/blank query
+# Global flags (available on every subcommand):
+#   --config <path>   (default: ~/.asuna/config.json)
+#   --profile <id>    (overrides config.profile_id)
+
+serve                                      # MCP stdio server (default when no subcommand is given)
+gateway [--port 0]                         # HTTP REST gateway (0 = ephemeral port)
+doctor [--verbose|--fix|--split-entries]   # exits non-zero on diagnostic errors; fails closed on PRAGMA integrity_check failure (skips --fix/--split-entries writes)
+search <query> [--top-k N (default: config.search.default_top_k, stock 5)] [--mode keyword|semantic|hybrid (default: config.search.search_mode, stock hybrid; aliases vector=semantic, fts=keyword; unknown value -> error)] [--role r] [--after|--before RFC3339|--last-days N]   # rejects empty/blank query
 list-profiles | list-sessions [--last-days N] [--limit 20]   # list-profiles: zero write/DB-creation side effects
 rebuild [--full] | export <session_id> | delete-turn <id>
 import <file.jsonl>          # rejects empty turns, cross-profile files (switch with --profile), and bad turn ts/role; logs L0 audit_log flags for unsafe turns
@@ -283,7 +346,21 @@ sql "SELECT ..."           # quote/backtick/bracket/comment-aware single-stateme
 
 ### 8.6 Hermes plugin
 
-`hermes-plugin/` provides `AMSMemoryProvider` (ordered single FIFO queue bounded at 128, isolated `requests.Session`, thread-safe session-ID locking, non-dict JSON response guarding, recall delimiter escaping) + `docker-compose.yml` + hash-locked `requirements-ci.txt`.
+- **Install:** `cd hermes-plugin && ./install.sh` (installs hash-pinned `requests` from `requirements.txt` via `--require-hashes --only-binary :all:` and copies `ams_memory/*.py` into `$HERMES_HOME/plugins/ams_memory/`, default `~/.hermes/plugins/ams_memory/`). Activate in Hermes `config.yaml`:
+
+```yaml
+memory:
+  provider: ams_memory
+```
+
+- **Config** (precedence: `$HERMES_HOME/ams.json` > env > default):
+  - `gateway_url` / `AMS_GATEWAY_URL` (default `http://127.0.0.1:8765`; blank warns & falls back)
+  - `api_key` / `AMS_API_KEY` (default `""`)
+  - `recall_top_k` / `AMS_RECALL_TOP_K` (default `5`, capped at `50`)
+  - `auto_recall` / `AMS_AUTO_RECALL` (default `true`)
+  - `auto_store` / `AMS_AUTO_STORE` (default `true`)
+- **LLM tools exposed:** `memory_search(query, top_k?)`, `memory_save(content)`.
+- **Reliability (`v3.1.1`):** `AMSMemoryProvider` uses an ordered single FIFO queue (bounded `128`), isolated `requests.Session`, `30s` `/capture` timeout, automatic UUID `batch_id` + up to 2 retries on HTTP `503`/timeout (capture & `memory_save`), monotonic flush deadline, thread-safe session-ID locking, non-dict JSON response guarding, and `<recalled_memories>` delimiter escaping. Also ships `hermes-plugin/docker-compose.yml` + hash-locked `requirements-ci.txt`.
 
 ### 8.7 Source map
 
@@ -365,9 +442,7 @@ guaranteed by the in-tx live+indexed recheck.
 - `.lck` / `backfill.lock` files are empty and permanent; orphaned lock files are
   harmless (the OS releases the lock on close/process death; no stale cleanup).
   They match neither the tmp-sweep nor the offload-tmp patterns.
-- **VERSION LOWER BOUND**: all concurrent writers on a profile must be >= this
-  version. Mixed old/new is NOT covered — old binaries have no `.lck` flock and
-  still do a post-commit Overwrite rename.
+- **VERSION LOWER BOUND**: all concurrent writers on a profile must be `>= v3.1.0`. Mixed old/new is NOT covered — old binaries have no `.lck` flock and still do a post-commit Overwrite rename.
 - Manual `.md` edits are DB-authority (redline 3): render overwrites unreconciled
   manual edits.
 - `delete-turn` semantic swing (race N2): delete-turn removes DB rows only (the
@@ -386,5 +461,5 @@ guaranteed by the in-tx live+indexed recheck.
 5. Do not mix `/capture` (append) and `save_session` (overwrite) on the same `session_id` — a semantic convention (the two faces have different turn/seq contracts). The byte-level truth-source swallow this once risked is closed for write failures: Append writes JSONL in-tx and Overwrite pre-writes outside the tx and renames in-tx, so a prepare/rename failure rolls the DB back atomically (§8.8). Residual window: an Overwrite whose rename succeeds but COMMIT fails leaves disk new / DB old until the next save or `rebuild --full` heals it (JSONL is the truth source).
 6. Keep `sqlite3` out of write paths; use `asuna-memory sql` for read-only inspection (`jieba` is in-process).
 7. `audit_log` is append-only with no automatic retention/prune (by design — the audit trail is immutable). It grows unbounded on long-lived deployments; monitor disk usage and plan out-of-band retention if needed.
-8. Multiple writers per profile are supported (§8.8): 1 gateway + N MCP `serve` + CLI on the same `<profile>/`, coordinated by WAL + `BEGIN IMMEDIATE` and `.md`/backfill flocks — no writer-exclusion lock. All writers must be >= the multi-writer version and share `embedding.dimensions`; network filesystems are forbidden. The former in-process-only `.md` last-writer-wins and startup backfill races are now guarded cross-process.
+8. Multiple writers per profile are supported (§8.8): 1 gateway + N MCP `serve` + CLI on the same `<profile>/`, coordinated by WAL + `BEGIN IMMEDIATE` and `.md`/backfill flocks — no writer-exclusion lock. All writers must be `>= v3.1.0` and share `embedding.dimensions`; network filesystems are forbidden. The former in-process-only `.md` last-writer-wins and startup backfill races are now guarded cross-process.
 9. `capture_dedup` (the `batch_id` idempotency table) is append-only with no automatic prune — one row per distinct `(session_id, batch_id)`, growing unbounded. `rebuild --full` and CLI `delete-turn` do not clear it (keys can outlive their data). The dedup row commits in the same atomic transaction as `sessions`/`turns`, so a partial-write phantom row cannot occur. Monitor disk usage and prune out-of-band if needed.

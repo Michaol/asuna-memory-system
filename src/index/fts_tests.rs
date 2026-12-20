@@ -1,4 +1,4 @@
-use super::*;
+use super::{Db, FtsStore};
 
 fn setup_test_data(db: &Db) {
     db.conn()

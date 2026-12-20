@@ -1,4 +1,4 @@
-use super::*;
+use super::{BoundedMemory, Db};
 
 /// F8: 凭据原文不得落进 audit_log——write/update/remove 三处 detail 都先
 /// redact_credentials 再截断；.md/DB 内容面保持原样，只有审计面脱敏。

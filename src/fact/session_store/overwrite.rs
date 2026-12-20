@@ -41,7 +41,7 @@ impl SessionStore<'_> {
         //    在事务内读（同 save_append，W15 消除跨进程 TOCTOU），值随事务
         //    结果传出，供 commit 后清理与 U5 升级缝隙的旧命名文件定位。
         let vec_store = VectorStore::new(self.db);
-        let (any_vec_skipped, prior_db) = run_in_transaction(self.db, || {
+        let (any_vec_skipped, inserted_count, prior_db) = run_in_transaction(self.db, || {
             use rusqlite::OptionalExtension;
             // C1: updated_at/created_at 水位在事务**内**取——窗口期提交者的
             // in-tx 戳恒 > rebuild 的 t0，结构性封死 updated_at<t0 误判
@@ -104,8 +104,14 @@ impl SessionStore<'_> {
                 ],
             )?;
 
-            let skipped =
+            let (skipped, inserted_count) =
                 self.write_turn_rows(conn, header, turns, start_ts, embeddings, &vec_store)?;
+            if inserted_count != turns.len() {
+                conn.execute(
+                    "UPDATE sessions SET turn_count = ?1 WHERE session_id = ?2",
+                    rusqlite::params![inserted_count as i64, header.session_id],
+                )?;
+            }
 
             if !stale_turns.is_empty() {
                 crate::index::provenance::remap_session_turn_refs(
@@ -120,7 +126,7 @@ impl SessionStore<'_> {
             // “DB 已提交/磁盘缺失，下次保存抹平”）。残余窗口：rename 成功后 COMMIT
             // 失败 → 磁盘已新而 DB 回滚，下次保存/rebuild（JSONL 为真相源）抹平。
             staged.commit()?;
-            Ok((skipped, prior_db))
+            Ok((skipped, inserted_count, prior_db))
         })?;
 
         // NEW-7 父目录 fsync 放在 COMMIT 之后：fsync 是磁盘 IO，不得拉长写事务
@@ -142,7 +148,7 @@ impl SessionStore<'_> {
         Ok(SaveStats {
             session_id: header.session_id.clone(),
             file_path,
-            turns_saved: turns.len(),
+            turns_saved: inserted_count,
             vectors_skipped: any_vec_skipped,
         })
     }
@@ -158,9 +164,10 @@ impl SessionStore<'_> {
         start_ts: i64,
         embeddings: Option<&[Vec<f32>]>,
         vec_store: &VectorStore<'_>,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<(bool, usize)> {
         let mut insert_stmt = conn.prepare_cached(INSERT_TURN_SQL)?;
         let mut any_vec_skipped = false;
+        let mut inserted_count = 0usize;
         // M7: 按 seq 去重，保留先见者（与 rebuild / insert_session_turns 同口径）——
         // 输入 turns 含重复 seq 时只入库首条，避免 UNIQUE/主键冲突或静默覆盖。
         let mut seen_seqs: std::collections::HashSet<u32> = std::collections::HashSet::new();
@@ -181,6 +188,7 @@ impl SessionStore<'_> {
                 &preview,
                 char_count,
             )?;
+            inserted_count += 1;
 
             if let Some(embs) = embeddings {
                 if i < embs.len() {
@@ -192,6 +200,6 @@ impl SessionStore<'_> {
                 }
             }
         }
-        Ok(any_vec_skipped)
+        Ok((any_vec_skipped, inserted_count))
     }
 }

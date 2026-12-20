@@ -1942,3 +1942,40 @@ fn test_rusqlite_043_empty_sql_and_sqlite_vec_abi() {
         .unwrap();
     assert_eq!(best_atom, 21);
 }
+
+#[test]
+fn tokenize_zh_propagates_null() {
+    let db = Db::open_memory().unwrap();
+    db.init_schema().unwrap();
+    let res: Option<String> = db
+        .conn()
+        .query_row("SELECT tokenize_zh(NULL)", [], |r| r.get(0))
+        .unwrap();
+    assert!(res.is_none(), "tokenize_zh(NULL) must return NULL");
+}
+
+#[test]
+fn init_schema_preserves_higher_user_version_on_trigger_repair() {
+    let db = Db::open_memory().unwrap();
+    db.init_schema().unwrap();
+    db.conn()
+        .execute_batch("PRAGMA user_version = 7; DROP TRIGGER turns_ai;")
+        .unwrap();
+
+    db.init_schema().unwrap();
+
+    let ver: i32 = db
+        .conn()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 7, "init_schema must never downgrade user_version > 6");
+    let has_trigger: bool = db
+        .conn()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='turns_ai')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(has_trigger, "missing trigger must still be repaired");
+}

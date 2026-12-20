@@ -118,17 +118,30 @@ impl Drop for MockEmbedder {
     }
 }
 
+/// Strip ambient `AMS_*` / `OPENAI_*` env vars so caller environment cannot
+/// break isolated test subprocesses (matches `characterization_37` / `format_compat`).
+fn sanitize_cmd(cmd: &mut Command) {
+    for (k, _) in std::env::vars_os() {
+        let ks = k.to_string_lossy();
+        if ks.starts_with("AMS_") || ks.starts_with("OPENAI_") {
+            cmd.env_remove(&k);
+        }
+    }
+}
+
 /// A spawned binary whose stdout/stderr are drained (so pipe buffers never block
 /// the child) and whose stdin can be held open (MCP `serve` exits on stdin EOF).
 struct Proc {
     child: Child,
     _stdin: Option<ChildStdin>,
+    stderr_buf: Arc<std::sync::Mutex<String>>,
     drains: Vec<JoinHandle<()>>,
 }
 
 impl Proc {
     fn spawn(args: &[&str], cfg: &Path, hold_stdin: bool) -> Self {
         let mut cmd = Command::new(BIN);
+        sanitize_cmd(&mut cmd);
         cmd.arg("--config")
             .arg(cfg)
             .arg("--profile")
@@ -143,6 +156,7 @@ impl Proc {
         });
         let mut child = cmd.spawn().expect("spawn binary");
         let stdin = child.stdin.take();
+        let stderr_buf = Arc::new(std::sync::Mutex::new(String::new()));
         let mut drains = Vec::new();
         if let Some(out) = child.stdout.take() {
             drains.push(std::thread::spawn(move || {
@@ -151,15 +165,31 @@ impl Proc {
             }));
         }
         if let Some(err) = child.stderr.take() {
+            let cap = Arc::clone(&stderr_buf);
             drains.push(std::thread::spawn(move || {
                 let mut buf = String::new();
                 let _ = BufReader::new(err).read_to_string(&mut buf);
+                if let Ok(mut g) = cap.lock() {
+                    *g = buf;
+                }
             }));
         }
         Self {
             child,
             _stdin: stdin,
+            stderr_buf,
             drains,
+        }
+    }
+
+    fn assert_alive(&mut self, label: &str) {
+        if let Some(status) = self.child.try_wait().expect("try_wait") {
+            let err = self
+                .stderr_buf
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            panic!("{label} exited prematurely with {status}; stderr:\n{err}");
         }
     }
 }
@@ -277,9 +307,11 @@ fn backfill_cost_guard_one_embedder_across_processes() {
 
     // Race gateway + serve on the SAME profile: exactly one backfill-embeds.
     let baseline = mock.hits();
-    let _gw = Proc::spawn(&["gateway", "--port", "0"], &cfg, false);
-    let _serve = Proc::spawn(&["serve"], &cfg, true);
+    let mut _gw = Proc::spawn(&["gateway", "--port", "0"], &cfg, false);
+    let mut _serve = Proc::spawn(&["serve"], &cfg, true);
     wait_for_backfill_convergence(&db_path, "gateway+serve");
+    _gw.assert_alive("gateway");
+    _serve.assert_alive("serve");
     assert_eq!(
         mock.hits() - baseline,
         1,

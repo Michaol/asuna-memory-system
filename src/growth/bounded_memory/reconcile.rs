@@ -445,7 +445,10 @@ impl<'a> BoundedMemory<'a> {
 
             for row in &bad_rows {
                 let sub_entries: Vec<String> = split_entries(&row.content);
-                for (idx, sub) in sub_entries.iter().enumerate() {
+                // M7: 仅首个**实际插入**的拆分子条目继承原行 supersedes_id，其余
+                // 置 None——否则首条目跳过时前驱失联复活，多条同时继承则会混乱。
+                let mut pending_supersedes = row.supersedes_id;
+                for sub in &sub_entries {
                     // M7: 拆分子条目经与 reinsert 相同的安全扫描/分隔符校验，
                     // 不合格者跳过（计 skipped），坏行里的注入内容不被拆分洗入库。
                     if !self.is_valid_reinsert_candidate(target, sub) {
@@ -460,10 +463,7 @@ impl<'a> BoundedMemory<'a> {
                         skipped += 1;
                         continue;
                     }
-                    // M7: 仅首个拆分子条目（idx==0）继承原行 supersedes_id，其余
-                    // 置 None——否则多条活行同时取代同一前驱，前驱会被重复级联
-                    // 删除/引用混乱。
-                    let inherit_supersedes = if idx == 0 { row.supersedes_id } else { None };
+                    let inherit_supersedes = pending_supersedes.take();
                     insert_stmt.execute(rusqlite::params![
                         target,
                         sub.as_str(),
@@ -493,6 +493,11 @@ impl<'a> BoundedMemory<'a> {
                     )?;
                     deref_stmt.execute(rusqlite::params![row.id])?;
                     delete_stmt.execute(rusqlite::params![row.id])?;
+                    // 若全部子条目均被跳过导致 supersedes_id 未被任何新行继承，
+                    // 且无其他行取代该前驱，将其自取代墓碑化以防已否定事实复活。
+                    if let Some(pred_id) = pending_supersedes {
+                        tombstone_unreferenced_predecessor(&tx, pred_id)?;
+                    }
                     deleted += 1;
                 }
             }
@@ -525,6 +530,32 @@ impl<'a> BoundedMemory<'a> {
             duplicates_skipped: skipped,
         })
     }
+}
+
+fn tombstone_unreferenced_predecessor(
+    tx: &rusqlite::Transaction<'_>,
+    pred_id: i64,
+) -> anyhow::Result<()> {
+    let still_referenced: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bounded_memory WHERE supersedes_id = ?1 AND id != ?1)",
+        rusqlite::params![pred_id],
+        |r| r.get(0),
+    )?;
+    if !still_referenced {
+        tx.execute(
+            "DELETE FROM vec_bounded_memory WHERE id = ?1",
+            rusqlite::params![pred_id],
+        )?;
+        tx.execute(
+            "DELETE FROM entities WHERE memory_atom_id = ?1",
+            rusqlite::params![pred_id],
+        )?;
+        tx.execute(
+            "UPDATE bounded_memory SET supersedes_id = ?1 WHERE id = ?1",
+            rusqlite::params![pred_id],
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

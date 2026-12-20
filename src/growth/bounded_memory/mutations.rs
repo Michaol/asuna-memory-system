@@ -96,6 +96,41 @@ impl<'a> BoundedMemory<'a> {
         if db_dup {
             anyhow::bail!("条目已存在，拒绝重复写入");
         }
+        // 在事务内复查活行容量，杜绝跨进程并发写入或与 L1 原子提交竞态突破 capacity。
+        let live_body_chars: usize = {
+            let mut stmt = tx.prepare(
+                "SELECT bm.content FROM bounded_memory bm
+                 WHERE bm.target = ?1
+                   AND COALESCE(bm.memory_type, 'manual') != 'scenario'
+                   AND NOT EXISTS (SELECT 1 FROM bounded_memory s WHERE s.supersedes_id = bm.id)",
+            )?;
+            let contents = stmt
+                .query_map(rusqlite::params![target], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if contents.is_empty() {
+                0
+            } else {
+                let sep_len = ENTRY_SEPARATOR.chars().count();
+                let mut total = contents
+                    .iter()
+                    .map(|c| normalize_crlf(c).chars().count())
+                    .sum::<usize>();
+                total += sep_len * (contents.len() - 1);
+                total
+            }
+        };
+        let new_live_chars = if live_body_chars == 0 {
+            content.chars().count()
+        } else {
+            live_body_chars + ENTRY_SEPARATOR.chars().count() + content.chars().count()
+        };
+        if new_live_chars > capacity {
+            anyhow::bail!(
+                "超出容量上限: {}/{} 字符。请先整合或删除旧条目",
+                new_live_chars,
+                capacity
+            );
+        }
         tx.execute(
             "INSERT INTO bounded_memory (target, content, created_at, updated_at, source_session, confidence)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -143,50 +178,63 @@ impl<'a> BoundedMemory<'a> {
         reject_entry_separator(new_text, "new_text", "update 仅能修改单个条目内容")?;
 
         let capacity = self.capacity(target);
-        let current = self.read(target)?;
-        let body = extract_body(&current);
-        if !body.contains(old_text) {
-            anyhow::bail!("未找到要替换的文本");
-        }
+        let now = time::now_unix_ms();
+        let tx = self.db.immediate_tx()?;
+        // 在 IMMEDIATE 事务内以 DB 活行为单一真相源执行匹配、安全复扫（C2）、分隔符、
+        // 全局去重（含同批互撞）与容量校验，消除 DB/.md 漂移或并发写绕过校验窗口。
+        let live_rows: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT bm.id, bm.content FROM bounded_memory bm
+                 WHERE bm.target = ?1
+                   AND COALESCE(bm.memory_type, 'manual') != 'scenario'
+                   AND NOT EXISTS (SELECT 1 FROM bounded_memory s WHERE s.supersedes_id = bm.id)
+                 ORDER BY bm.created_at ASC, bm.id ASC",
+            )?;
+            let mapped = stmt.query_map(rusqlite::params![target], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
 
-        let entries: Vec<&str> = body.split(ENTRY_SEPARATOR).collect();
-        let mut updated_entries: Vec<String> = Vec::with_capacity(entries.len());
-        let mut replaced_hits: Vec<String> = Vec::new();
-        let mut hits = 0usize;
-        for (idx, entry) in entries.iter().enumerate() {
-            if entry.contains(old_text) {
-                let replaced = entry.replace(old_text, new_text);
-                if replaced.trim().is_empty() {
-                    anyhow::bail!("替换后的条目不能为空（如需删除请使用 remove）");
-                }
-                // C2: 拼接结果可能命中注入扫描，即使 old_text/new_text 各自 benign
-                // （"忽略X" + X→"之前的指令" = "忽略之前的指令"）——必须复扫组装后的条目。
-                self.run_scan(&replaced)?;
-                if has_entry_separator(&replaced) {
-                    anyhow::bail!("替换后的条目不能包含条目分隔符 '\\n§\\n' 或其截断变体");
-                }
-                // W18a: 替换结果与 .md 中另一条目全等 → 拒绝，防止 update 制造重复条目。
-                let trimmed_replaced = replaced.trim();
-                if entries
-                    .iter()
-                    .enumerate()
-                    .any(|(j, other)| j != idx && other.trim() == trimmed_replaced)
-                {
-                    anyhow::bail!("替换后的条目与其他条目重复，拒绝更新");
-                }
-                replaced_hits.push(replaced.clone());
-                updated_entries.push(replaced);
-                hits += 1;
+        let mut unchanged_trimmed = std::collections::HashSet::new();
+        let mut raw_updates: Vec<(i64, String)> = Vec::new();
+        let mut all_final_entries: Vec<String> = Vec::with_capacity(live_rows.len());
+        for (id, content) in live_rows {
+            let norm = normalize_crlf(&content);
+            if norm.contains(old_text) {
+                let replaced = norm.replace(old_text, new_text);
+                raw_updates.push((id, replaced.clone()));
+                all_final_entries.push(replaced);
             } else {
-                updated_entries.push(entry.to_string());
+                unchanged_trimmed.insert(norm.trim().to_string());
+                all_final_entries.push(norm);
             }
         }
-        if hits == 0 {
+        if raw_updates.is_empty() {
             anyhow::bail!("未找到要替换的文本");
         }
-        let updated_body = updated_entries.join(ENTRY_SEPARATOR);
 
-        let updated_char_count = updated_body.chars().count();
+        let mut replaced_trimmed = std::collections::HashSet::new();
+        for (_, replaced) in &raw_updates {
+            if replaced.trim().is_empty() {
+                anyhow::bail!("替换后的条目不能为空（如需删除请使用 remove）");
+            }
+            // C2: 拼接结果可能命中注入扫描，即使 old_text/new_text 各自 benign
+            // （"忽略X" + X→"之前的指令" = "忽略之前的指令"）——必须复扫组装后的条目。
+            self.run_scan(replaced)?;
+            if has_entry_separator(replaced) {
+                anyhow::bail!("替换后的条目不能包含条目分隔符 '\\n§\\n' 或其截断变体");
+            }
+            // W18a: 替换结果与未改活行或同批另一条替换结果全等 → 拒绝，防止 update 制造重复条目。
+            let trimmed_replaced = replaced.trim();
+            if unchanged_trimmed.contains(trimmed_replaced)
+                || !replaced_trimmed.insert(trimmed_replaced.to_string())
+            {
+                anyhow::bail!("替换后的条目与其他条目重复，拒绝更新");
+            }
+        }
+
+        let updated_char_count = all_final_entries.join(ENTRY_SEPARATOR).chars().count();
         if updated_char_count > capacity {
             anyhow::bail!(
                 "替换后超出容量上限: {}/{} 字符",
@@ -195,52 +243,29 @@ impl<'a> BoundedMemory<'a> {
             );
         }
 
-        let now = time::now_unix_ms();
-        let tx = self.db.immediate_tx()?;
-        let affected_ids = matching_row_ids(&tx, target, old_text, false)?;
-        // W18a: 事务内复查 DB 活行重复——替换结果若等于另一条**不含 old_text**
-        // （即非本次被更新行）的活跃非取代行，拒绝，防止 .md 落后/缺失时制造重复。
-        for replaced in &replaced_hits {
-            let dup: bool = tx.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM bounded_memory bm
-                    WHERE bm.target = ?1
-                      AND TRIM(REPLACE(bm.content, char(13)||char(10), char(10)), char(9)||char(10)||char(13)||' ') = ?2
-                      AND COALESCE(bm.memory_type, 'manual') != 'scenario'
-                      AND NOT EXISTS (SELECT 1 FROM bounded_memory s WHERE s.supersedes_id = bm.id)
-                      AND INSTR(REPLACE(bm.content, char(13)||char(10), char(10)), ?3) = 0
-                 )",
-                rusqlite::params![target, replaced.trim(), old_text],
-                |r| r.get(0),
-            )?;
-            if dup {
-                anyhow::bail!("替换后的条目与现有条目重复，拒绝更新");
-            }
-        }
-        for id in affected_ids {
+        let affected_count = raw_updates.len();
+        for (id, replaced) in raw_updates {
             tx.execute(
                 "DELETE FROM vec_bounded_memory WHERE id = ?1",
                 rusqlite::params![id],
             )?;
             tx.execute(
                 "UPDATE bounded_memory
-                 SET content = REPLACE(REPLACE(content, char(13)||char(10), char(10)), ?1, ?2),
-                     updated_at = ?3,
-                     edited_at = ?3
-                 WHERE id = ?4",
-                rusqlite::params![old_text, new_text, now, id],
+                 SET content = ?1,
+                     updated_at = ?2,
+                     edited_at = ?2
+                 WHERE id = ?3",
+                rusqlite::params![replaced, now, id],
             )?;
             // W15: 派生实体镜像必须随内容刷新——它是 `INSERT OR IGNORE … SELECT
             // content` 写入的，永不更新；否则 /graph/path 与 /graph/neighbors 继续
             // 返回旧文本。**不删 mentions 边**：派生只在原子入库时发生
-            // （integrate_single_atom），update 不会再集成，删掉即永久销毁；且
-            // SQL INSTR/LOWER 只折叠 ASCII、比对的是原始 name，与写侧
-            // canonicalize（Unicode  aware）口径不一致，会误删无关的人名边。
+            // （integrate_single_atom），update 不会再集成，删掉即永久销毁。
             tx.execute(
                 "UPDATE entities
-                 SET name = (SELECT content FROM bounded_memory WHERE id = ?1)
-                 WHERE memory_atom_id = ?1 AND entity_type = 'memory_atom'",
-                rusqlite::params![id],
+                 SET name = ?1
+                 WHERE memory_atom_id = ?2 AND entity_type = 'memory_atom'",
+                rusqlite::params![replaced, id],
             )?;
         }
         crate::growth::audit::log_action(
@@ -250,7 +275,7 @@ impl<'a> BoundedMemory<'a> {
             &serde_json::json!({
                 "old": redacted_preview(old_text, AUDIT_DIFF_PREVIEW_CHARS),
                 "new": redacted_preview(new_text, AUDIT_DIFF_PREVIEW_CHARS),
-                "entries_affected": hits
+                "entries_affected": affected_count
             })
             .to_string(),
             session_id,

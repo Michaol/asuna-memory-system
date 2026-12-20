@@ -1,4 +1,4 @@
-use super::*;
+use super::{check_dedup, cosine_similarity, DedupResult};
 
 #[test]
 fn test_cosine_similarity_identical() {

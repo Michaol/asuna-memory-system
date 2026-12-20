@@ -60,7 +60,7 @@ pub(super) fn batch_fetch_atoms(
         return Ok(Vec::new());
     }
 
-    let mut all_atoms: Vec<(f64, serde_json::Value)> = Vec::new();
+    let mut all_atoms: Vec<(f64, i64, i64, serde_json::Value)> = Vec::new();
     crate::index::sql_util::for_each_in_chunk::<i64, ApiError, _>(atom_ids, |chunk, in_clause| {
         let sql = format!(
                 "SELECT bm.id, bm.content, COALESCE(bm.memory_type, 'manual'),
@@ -81,15 +81,19 @@ pub(super) fn batch_fetch_atoms(
         })?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(chunk), |row| {
+                let id = row.get::<_, i64>(0)?;
                 let score = row.get::<_, f64>(3)?;
+                let created_at = row.get::<_, i64>(4)?;
                 Ok((
                     score,
+                    created_at,
+                    id,
                     serde_json::json!({
-                        "id": row.get::<_, i64>(0)?,
+                        "id": id,
                         "content": row.get::<_, String>(1)?,
                         "memory_type": row.get::<_, String>(2)?,
                         "confidence_score": score,
-                        "created_at": row.get::<_, i64>(4)?
+                        "created_at": created_at
                     }),
                 ))
             })
@@ -114,8 +118,12 @@ pub(super) fn batch_fetch_atoms(
         }
         Ok(())
     })?;
-    all_atoms.sort_by(|a, b| b.0.total_cmp(&a.0));
-    Ok(all_atoms.into_iter().map(|(_, v)| v).collect())
+    all_atoms.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    Ok(all_atoms.into_iter().map(|(_, _, _, v)| v).collect())
 }
 
 fn search_results_to_json(results: &[crate::fact::search::SearchResult]) -> Vec<serde_json::Value> {

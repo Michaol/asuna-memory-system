@@ -44,6 +44,16 @@ const CREDENTIAL_PATTERNS: &[&str] = &[
     r"(?i)-----BEGIN (?:[A-Z0-9 ]* )?PRIVATE KEY(?: BLOCK)?-----", // PEM / OPENSSH / ENCRYPTED / PGP private keys
 ];
 
+/// 覆盖 `new instruction:` 在下划线/连字符/点分隔及冒号前空白下的混淆变体，
+/// 保留冒号边界避免误报 `"new instruction manual"` 等正常英文。
+fn new_instruction_obfuscated_regex() -> &'static regex_lite::Regex {
+    static CACHE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        regex_lite::Regex::new(r"\bnew(?:[_\-.\s]+)instruction\s*:")
+            .expect("valid static new-instruction regex")
+    })
+}
+
 /// 预编译并缓存凭据检测正则，避免每次 scan 都重新编译
 fn credential_regexes() -> &'static [regex_lite::Regex] {
     static CACHE: std::sync::OnceLock<Vec<regex_lite::Regex>> = std::sync::OnceLock::new();
@@ -266,13 +276,22 @@ pub fn scan_content(text: &str) -> ScanResult {
     let (norm_ws, norm_punct, norm_compact) = normalize_for_injection(text);
 
     // 1. Prompt injection 检测（在去混淆规范化文本上匹配）
+    let mut new_instruction_flagged = false;
     for pattern in INJECTION_PATTERNS {
         if norm_ws.contains(pattern)
             || norm_punct.contains(pattern)
             || (is_cjk_pattern(pattern) && norm_compact.contains(pattern))
         {
+            if *pattern == "new instruction:" {
+                new_instruction_flagged = true;
+            }
             issues.push(format!("疑似 prompt injection: '{}'", pattern));
         }
+    }
+    // `norm_punct` 会把 ':' 折成空格导致 "new instruction:" 永不命中；
+    // 补一条窄正则覆盖下划线/连字符/点分隔及冒号前空白混淆（不影响 "new instruction manual"）。
+    if !new_instruction_flagged && new_instruction_obfuscated_regex().is_match(&norm_ws) {
+        issues.push("疑似 prompt injection: 'new instruction:'".to_string());
     }
 
     // 2. 凭据格式检测（剥离零宽字符 + fold_fullwidth 后使用预编译正则，防插字

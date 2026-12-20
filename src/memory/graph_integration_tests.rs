@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    canonicalize, ensure_atom_entity_exists, integrate_atom_with_graph, is_reserved_derived_key,
+    multi_hop_query, multi_hop_query_with_node_cap, multi_hop_query_with_truncation, params,
+    CONFIDENCE_FROM_SESSION, CONFIDENCE_MENTIONS, CONFIDENCE_RELATED_TO, CONFIDENCE_SUPERSEDES,
+};
 use crate::index::db::Db;
 
 #[test]
@@ -531,4 +535,37 @@ fn test_multi_hop_with_truncation_false_on_complete_results() {
     let (zero_hop, truncated) = multi_hop_query_with_truncation(&db, "Rust", 0, None).unwrap();
     assert!(zero_hop.is_empty());
     assert!(!truncated);
+}
+
+#[test]
+fn integrate_atom_skips_when_atom_key_hijacked() {
+    let db = Db::open_memory().unwrap();
+    db.init_schema().unwrap();
+    let atom_id = insert_atom(&db, "legit atom content");
+    let canonical = format!("atom_{atom_id}");
+    db.conn()
+        .execute(
+            "INSERT INTO entities (canonical, name, entity_type, first_seen, last_seen, memory_atom_id)
+             VALUES (?1, 'hijacked', 'concept', 1, 1, NULL)",
+            rusqlite::params![canonical],
+        )
+        .unwrap();
+
+    let res = integrate_atom_with_graph(
+        &db,
+        atom_id,
+        "legit atom content",
+        None,
+        Some("sess-1"),
+        &["Rust".to_string()],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(res.mentions_created, 0);
+    assert!(!res.from_session_created);
+    let edge_count: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(*) FROM relations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(edge_count, 0, "no edges may attach to hijacked atom key");
 }

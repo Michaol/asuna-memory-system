@@ -22,6 +22,7 @@ import os
 import queue
 import re
 import threading
+import time
 import uuid
 from abc import ABC
 from datetime import datetime, timezone
@@ -44,8 +45,10 @@ logger = logging.getLogger(__name__)
 
 # Timeouts (seconds)
 _RECALL_TIMEOUT = 5
-_CAPTURE_TIMEOUT = 15
+_CAPTURE_TIMEOUT = 30
 _REQUEST_TIMEOUT = 10
+_CAPTURE_MAX_RETRIES = 2
+_CAPTURE_RETRY_BACKOFF = (0.5, 1.0)
 _MAX_QUERY_CHARS = 10000
 _MAX_TOP_K = 50
 _CAPTURE_QUEUE_MAXSIZE = 128
@@ -57,18 +60,35 @@ def _escape_recalled_delimiters(text: Any) -> str:
     return re.sub(r"(?i)<(\s*(?:/\s*)?recalled_memories\b)", r"&lt;\1", str(text))
 
 
-_URL_SCHEME_SLASH_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*):(/+)(.*)$")
+def _split_scheme_slashes(trimmed: str) -> Optional[Tuple[str, str, str]]:
+    """Linear O(n) replacement for ^([A-Za-z][A-Za-z0-9+.-]*):(/+)(.*)$ (avoids S8786)."""
+    colon = trimmed.find(":")
+    if colon <= 0:
+        return None
+    scheme = trimmed[:colon]
+    if not scheme[0].isascii() or not scheme[0].isalpha():
+        return None
+    if not all(ch.isascii() and (ch.isalnum() or ch in "+.-") for ch in scheme[1:]):
+        return None
+    rest = trimmed[colon + 1 :]
+    if not rest.startswith("/"):
+        return None
+    after_slashes = rest.lstrip("/")
+    if "\n" in after_slashes:
+        return None
+    slashes = rest[: len(rest) - len(after_slashes)]
+    return scheme, slashes, after_slashes
 
 
 def _sanitize_url_for_log(url: str) -> str:
     """N-D + W16 + C9: strip userinfo/query/fragment before logging (mirror Rust sanitize_url_for_log)."""
     trimmed = url.strip()
-    m = _URL_SCHEME_SLASH_RE.match(trimmed)
-    if m and (
-        m.group(2).startswith("//")
-        or m.group(1).lower() in ("http", "https", "ws", "wss", "ftp", "socks4", "socks4a", "socks5", "socks5h")
+    parts = _split_scheme_slashes(trimmed)
+    if parts is not None and (
+        parts[1].startswith("//")
+        or parts[0].lower() in ("http", "https", "ws", "wss", "ftp", "socks4", "socks4a", "socks5", "socks5h")
     ):
-        scheme, slashes, after_slashes = m.group(1), m.group(2), m.group(3)
+        scheme, slashes, after_slashes = parts
         stripped = _strip_userinfo_before_qf(after_slashes)
         if stripped is not None:
             return f"{scheme}:{slashes}{stripped}"
@@ -80,6 +100,15 @@ def _sanitize_url_for_log(url: str) -> str:
     return trimmed.split("?", 1)[0].split("#", 1)[0]
 
 
+def _looks_like_host_port(authority: str) -> bool:
+    left, right = authority.split(":", 1)
+    return (
+        right.isdigit()
+        and 0 < int(right) <= 65535
+        and ("." in left or left.lower() == "localhost")
+    )
+
+
 def _strip_userinfo_before_qf(rest: str) -> Optional[str]:
     """Strip userinfo (including credentials containing '?', '#', or '/') before stripping query/fragment."""
     parts = re.split(r"([/?#])", rest, maxsplit=1)
@@ -88,41 +117,55 @@ def _strip_userinfo_before_qf(rest: str) -> Optional[str]:
     if "@" in authority:
         host_port = authority.rsplit("@", 1)[-1]
         return f"{host_port}{tail}".split("?", 1)[0].split("#", 1)[0]
-    if authority.startswith("["):
+    if authority.startswith("[") or "@" not in rest:
         return None
-    before_qf = rest.split("?", 1)[0].split("#", 1)[0]
-    if "@" in rest:
-        if ":" in authority:
-            left, right = authority.split(":", 1)
-            looks_like_host_port = (
-                right.isdigit()
-                and 0 < int(right) <= 65535
-                and ("." in left or left.lower() == "localhost")
-            )
-            if not looks_like_host_port:
-                host_and_rest = rest.rsplit("@", 1)[-1]
-                return host_and_rest.split("?", 1)[0].split("#", 1)[0]
+    if ":" in authority:
+        if _looks_like_host_port(authority):
             return None
-        if "." not in authority and authority.lower() != "localhost":
-            _, _, after_at = before_qf.rpartition("@")
-            if after_at and any(c in after_at for c in (".", ":", "/")):
-                return after_at
+        return rest.rsplit("@", 1)[-1].split("?", 1)[0].split("#", 1)[0]
+    if "." not in authority and authority.lower() != "localhost":
+        before_qf = rest.split("?", 1)[0].split("#", 1)[0]
+        _, _, after_at = before_qf.rpartition("@")
+        if after_at and any(c in after_at for c in (".", ":", "/")):
+            return after_at
     return None
 
 
-# v4-M3: URL-like substrings inside free-form exception text — scheme:// and
-# protocol-relative forms, plus scheme-less "user:pass@host" (requests embeds
-# the raw URL in InvalidURL/MissingSchema messages, userinfo included).
-_URL_IN_TEXT = re.compile(
-    r"""(?:[A-Za-z][A-Za-z0-9+.-]*:)?//[^\s'"<>]+|[^\s'"<>:/]+:[^\s'"<>@/]*@[^\s'"<>]+"""
-)
+# v4-M3: single character-class linear tokenizer (zero backtracking, S8786-clean);
+# URL-like tokens are classified and sanitized in _sanitize_token_in_exc.
+_TOKEN_RE = re.compile(r"""[^\s'"<>]+""")
+
+
+def _find_scheme_start(token: str, slash_idx: int) -> int:
+    if slash_idx == 0 or token[slash_idx - 1] != ":":
+        return slash_idx
+    pos = slash_idx - 1
+    while pos > 0 and token[pos - 1].isascii() and (
+        token[pos - 1].isalnum() or token[pos - 1] in "+.-"
+    ):
+        pos -= 1
+    if pos < slash_idx - 1 and token[pos].isascii() and token[pos].isalpha():
+        return pos
+    return slash_idx
+
+
+def _sanitize_token_in_exc(token: str) -> str:
+    slash_idx = token.find("//")
+    if slash_idx != -1:
+        start = _find_scheme_start(token, slash_idx)
+        return token[:start] + _sanitize_url_for_log(token[start:])
+    at_idx = token.rfind("@")
+    colon_idx = token.find(":")
+    if 0 < colon_idx < at_idx and "/" not in token[:colon_idx]:
+        return _sanitize_url_for_log(token)
+    return token
 
 
 def _sanitize_exc_for_log(exc: BaseException) -> str:
     """v4-M3: requests exception strings can embed the raw gateway URL with
     credentials; run every URL-like substring through _sanitize_url_for_log
     before it reaches the log (mirror of the Rust log-sanitizing yardstick)."""
-    return _URL_IN_TEXT.sub(lambda m: _sanitize_url_for_log(m.group(0)), str(exc))
+    return _TOKEN_RE.sub(lambda m: _sanitize_token_in_exc(m.group(0)), str(exc))
 
 
 def _parse_top_k(raw: Any, default: int = 5) -> int:
@@ -151,6 +194,45 @@ def _parse_bool_flag(raw: Any, key: str, default: bool = True) -> bool:
         default,
     )
     return default
+
+
+def _append_turn_if_str(
+    turns: List[Dict[str, Any]], role: str, content: Any, now_ms: int
+) -> None:
+    if not content:
+        return
+    if isinstance(content, str):
+        turns.append({"role": role, "content": content, "timestamp": now_ms})
+    else:
+        logger.warning(
+            "AMS sync_turn ignoring non-str %s_content (%s)",
+            role,
+            type(content).__name__,
+        )
+
+
+def _warn_if_invalid_session_id(session_id: Any) -> None:
+    """Warn if session_id violates the gateway's validate_session_id rules."""
+    if not isinstance(session_id, str) or not session_id:
+        return
+    if (
+        len(session_id) > 255
+        or session_id in (".", "..")
+        or any(ch in session_id for ch in (":", "/", "\\"))
+        or ".." in session_id
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in session_id)
+    ):
+        logger.warning(
+            "AMS session_id %r may be rejected by gateway validate_session_id",
+            session_id,
+        )
+
+
+def _is_requests_timeout(exc: BaseException) -> bool:
+    if requests is None:
+        return False
+    timeout_cls = getattr(getattr(requests, "exceptions", None), "Timeout", None)
+    return isinstance(timeout_cls, type) and isinstance(exc, timeout_cls)
 
 
 def _resp_json_dict(resp: Any, op: str) -> Dict[str, Any]:
@@ -356,13 +438,15 @@ class AMSMemoryProvider(MemoryProvider):
             return
 
         sid = session_id or self._ensure_session_id()
+        _warn_if_invalid_session_id(sid)
 
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-        turns = []
-        if user_content:
-            turns.append({"role": "user", "content": user_content, "timestamp": now_ms})
-        if assistant_content:
-            turns.append({"role": "assistant", "content": assistant_content, "timestamp": now_ms})
+        turns: List[Dict[str, Any]] = []
+        _append_turn_if_str(turns, "user", user_content, now_ms)
+        _append_turn_if_str(turns, "assistant", assistant_content, now_ms)
+        if not turns:
+            return
+        batch_id = str(uuid.uuid4())
 
         # N-C: worker 启动失败（线程资源耗尽 RuntimeError）纳入降级，与 queue.Full
         # 同尺标——告警+丢轮，不让异常穿透进 Hermes agent loop。
@@ -379,7 +463,7 @@ class AMSMemoryProvider(MemoryProvider):
                 )
                 return
             try:
-                self._capture_queue.put_nowait(("capture", sid, turns))
+                self._capture_queue.put_nowait(("capture", sid, turns, batch_id))
             except queue.Full:
                 logger.warning(
                     "AMS capture queue full (%d); dropping turn for session %s",
@@ -533,8 +617,9 @@ class AMSMemoryProvider(MemoryProvider):
             return True
 
     def _capture_worker_loop(self) -> None:
-        worker_session = requests.Session() if requests is not None else None
+        worker_session: Optional[Any] = None
         try:
+            worker_session = requests.Session() if requests is not None else None
             while True:
                 try:
                     item = self._capture_queue.get(timeout=0.5)
@@ -548,6 +633,8 @@ class AMSMemoryProvider(MemoryProvider):
                     self._handle_worker_item(item, worker_session)
                 finally:
                     self._capture_queue.task_done()
+        except Exception as e:
+            logger.warning("AMS capture worker exited unexpectedly: %s", _sanitize_exc_for_log(e))
         finally:
             if worker_session is not None:
                 try:
@@ -559,9 +646,13 @@ class AMSMemoryProvider(MemoryProvider):
         """Dispatch one queued capture/flush item on the worker thread."""
         kind = item[0]
         if kind == "capture":
-            _, sid, turns = item
+            if len(item) >= 4:
+                _, sid, turns, batch_id = item[0], item[1], item[2], item[3]
+            else:
+                _, sid, turns = item[0], item[1], item[2]
+                batch_id = None
             if worker_session is not None:
-                self._post_capture(worker_session, sid, turns)
+                self._post_capture(worker_session, sid, turns, batch_id=batch_id)
         elif kind == "flush":
             item[1].set()
 
@@ -577,15 +668,17 @@ class AMSMemoryProvider(MemoryProvider):
         except queue.Full:
             logger.warning("AMS capture queue full while flushing before session_end")
             return
-        # Shutdown may stop the worker after the flush item is queued, leaving it
-        # unconsumed; bail out promptly instead of empty-waiting the full timeout.
-        remaining = timeout
-        while remaining > 0:
+        # Shutdown or unexpected worker death may leave the flush item unconsumed;
+        # bail out promptly using a monotonic deadline instead of spinning.
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             if done.wait(min(0.1, remaining)):
                 return
-            if self._stop_event.is_set() or self._closed:
+            if self._stop_event.is_set() or self._closed or not worker.is_alive():
                 return
-            remaining -= 0.1
         logger.warning("AMS capture flush timed out after %.1fs", timeout)
 
     def _log_http_error(self, op: str, status_code: int) -> None:
@@ -600,28 +693,85 @@ class AMSMemoryProvider(MemoryProvider):
             return {"Authorization": f"Bearer {self.api_key}"}
         return {}
 
+    def _wait_capture_retry(
+        self, op: str, reason: str, attempt: int, batch_id: Optional[str]
+    ) -> bool:
+        """Sleep backoff for retryable /capture failures; return False if stopping."""
+        if attempt >= _CAPTURE_MAX_RETRIES or self._stop_event.is_set():
+            return False
+        delay = _CAPTURE_RETRY_BACKOFF[min(attempt, len(_CAPTURE_RETRY_BACKOFF) - 1)]
+        logger.warning(
+            "AMS %s %s (attempt %d/%d); retrying in %.2fs with batch_id=%s",
+            op,
+            reason,
+            attempt + 1,
+            _CAPTURE_MAX_RETRIES + 1,
+            delay,
+            batch_id,
+        )
+        return not (delay > 0 and self._stop_event.wait(delay))
+
+    def _post_capture_with_retry(
+        self,
+        session: Any,
+        session_id: str,
+        turns: List[Dict[str, Any]],
+        batch_id: Optional[str],
+        op: str,
+    ) -> Tuple[Optional[Any], Optional[BaseException]]:
+        """POST /capture with idempotent batch_id retry on 503 or Timeout."""
+        payload: Dict[str, Any] = {"session_id": session_id, "turns": turns}
+        if batch_id:
+            payload["batch_id"] = batch_id
+        for attempt in range(_CAPTURE_MAX_RETRIES + 1):
+            try:
+                resp = session.post(
+                    f"{self.gateway_url}/capture",
+                    json=payload,
+                    timeout=_CAPTURE_TIMEOUT,
+                    headers=self._auth_headers(),
+                    allow_redirects=False,
+                )
+            except Exception as e:
+                if _is_requests_timeout(e) and self._wait_capture_retry(
+                    op, "timed out", attempt, batch_id
+                ):
+                    continue
+                return None, e
+
+            if resp.status_code == 503 and self._wait_capture_retry(
+                op, "returned HTTP 503", attempt, batch_id
+            ):
+                continue
+            return resp, None
+        return None, None
+
     def _post_capture(
         self,
         session: Any,
         session_id: str,
         turns: List[Dict[str, Any]],
+        *,
+        batch_id: Optional[str] = None,
     ) -> None:
         """POST /capture on the background worker thread."""
-        try:
-            resp = session.post(
-                f"{self.gateway_url}/capture",
-                json={"session_id": session_id, "turns": turns},
-                timeout=_CAPTURE_TIMEOUT,
-                headers=self._auth_headers(),
-                allow_redirects=False,
-            )
-            if resp.status_code == 200:
+        effective_batch_id = batch_id or str(uuid.uuid4())
+        resp, err = self._post_capture_with_retry(
+            session, session_id, turns, effective_batch_id, "capture"
+        )
+        if err is not None:
+            logger.warning("AMS capture failed: %s", _sanitize_exc_for_log(err))
+            return
+        if resp is None:
+            return
+        if resp.status_code == 200:
+            try:
                 saved = _resp_json_dict(resp, "capture").get("turns_saved", 0)
                 logger.debug("AMS captured %d turns (session=%s)", saved, session_id)
-            else:
-                self._log_http_error("capture", resp.status_code)
-        except Exception as e:
-            logger.warning("AMS capture failed: %s", _sanitize_exc_for_log(e))
+            except Exception as e:
+                logger.warning("AMS capture failed: %s", _sanitize_exc_for_log(e))
+        else:
+            self._log_http_error("capture", resp.status_code)
 
     def _format_memories(self, memories: List[Dict[str, Any]]) -> str:
         """Format recalled memories as an untrusted-data context block for the LLM."""
@@ -714,33 +864,28 @@ class AMSMemoryProvider(MemoryProvider):
             return {"error": f"Save failed: {self._session_unavailable_reason()}.", "saved": False}
 
         sid = self._ensure_session_id()
+        _warn_if_invalid_session_id(sid)
 
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-        try:
-            resp = session.post(
-                f"{self.gateway_url}/capture",
-                json={
-                    "session_id": sid,
-                    "turns": [{
-                        "role": "system",
-                        "content": content,
-                        "timestamp": now_ms,
-                    }],
-                },
-                timeout=_REQUEST_TIMEOUT,
-                headers=self._auth_headers(),
-                allow_redirects=False,
-            )
-            if resp.status_code == 200:
-                result: Dict[str, Any] = {"saved": True}
-                if "confidence" in args:
-                    result["note"] = "confidence is managed by the memory server"
-                return result
-            self._log_http_error("memory_save", resp.status_code)
-            return {"error": f"Save failed (HTTP {resp.status_code}).", "saved": False}
-        except Exception as e:
-            logger.warning("AMS memory_save failed: %s", _sanitize_exc_for_log(e))
+        batch_id = str(uuid.uuid4())
+        turns = [{
+            "role": "system",
+            "content": content,
+            "timestamp": now_ms,
+        }]
+        resp, err = self._post_capture_with_retry(session, sid, turns, batch_id, "memory_save")
+        if err is not None:
+            logger.warning("AMS memory_save failed: %s", _sanitize_exc_for_log(err))
             return {"error": "Save failed: gateway request error.", "saved": False}
+        if resp is None:
+            return {"error": "Save failed: gateway request error.", "saved": False}
+        if resp.status_code == 200:
+            result: Dict[str, Any] = {"saved": True}
+            if "confidence" in args:
+                result["note"] = "confidence is managed by the memory server"
+            return result
+        self._log_http_error("memory_save", resp.status_code)
+        return {"error": f"Save failed (HTTP {resp.status_code}).", "saved": False}
 
 
 # ── Plugin registration ─────────────────────────────────────────
@@ -756,13 +901,23 @@ def _resolve_hermes_home() -> Path:
         return Path(env_home) if env_home else Path.home() / ".hermes"
 
 
-def _merge_str_field(cfg: Dict[str, Any], file_cfg: Dict[str, Any], key: str) -> None:
+def _merge_str_field(
+    cfg: Dict[str, Any], file_cfg: Dict[str, Any], key: str, *, allow_blank: bool = True
+) -> None:
     """S3776: 提取字符串字段合并，降低 _merge_file_config 认知复杂度。"""
     if key not in file_cfg:
         return
     val = file_cfg[key]
     if isinstance(val, str):
-        cfg[key] = val.strip()
+        stripped = val.strip()
+        if not allow_blank and not stripped:
+            logger.warning(
+                "Ignoring blank ams.json %s; keeping %s",
+                key,
+                _sanitize_url_for_log(cfg.get(key, "")),
+            )
+            return
+        cfg[key] = stripped
     else:
         logger.warning("Ignoring invalid ams.json %s: expected string", key)
 
@@ -788,8 +943,8 @@ def _merge_top_k(cfg: Dict[str, Any], file_cfg: Dict[str, Any]) -> None:
 
 
 def _merge_file_config(cfg: Dict[str, Any], file_cfg: Dict[str, Any]) -> None:
-    for key in ("gateway_url", "api_key"):
-        _merge_str_field(cfg, file_cfg, key)
+    _merge_str_field(cfg, file_cfg, "gateway_url", allow_blank=False)
+    _merge_str_field(cfg, file_cfg, "api_key")
     _merge_top_k(cfg, file_cfg)
     for key in ("auto_recall", "auto_store"):
         _merge_bool_field(cfg, file_cfg, key)

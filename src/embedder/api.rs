@@ -186,8 +186,11 @@ impl ApiEmbedder {
                     None => (api_url.trim_end_matches('/'), None),
                 };
                 if base_part.ends_with("/text-embedding") {
-                    // User provided the full service path already
-                    api_url.to_string()
+                    // User provided the full service path already; return normalized URL without trailing '/'.
+                    match query_part {
+                        Some(q) => format!("{base_part}?{q}"),
+                        None => base_part.to_string(),
+                    }
                 } else {
                     match query_part {
                         Some(q) => format!(

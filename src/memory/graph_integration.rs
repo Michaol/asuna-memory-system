@@ -260,13 +260,32 @@ pub(crate) fn integrate_atom_with_graph_on_conn(
 ) -> Result<GraphIntegrationResult> {
     let now = time::now_unix_ms();
 
-    // 1. Create entity for this atom
+    // 1. Create entity for this atom and verify ownership (guards against
+    //    pre-existing entity hijacking the reserved `atom_<id>` canonical key).
     let atom_canonical = canonicalize(&format!("atom_{}", atom_id));
     conn.execute(
         "INSERT OR IGNORE INTO entities (canonical, name, entity_type, first_seen, last_seen, memory_atom_id)
          VALUES (?1, ?2, 'memory_atom', ?3, ?3, ?4)",
         params![atom_canonical, atom_content, now, atom_id],
     )?;
+    if !ensure_atom_entity_exists(conn, &atom_canonical, atom_id)? {
+        tracing::warn!(
+            "Graph integration skipped for atom {}: entity '{}' is not owned by memory_atom_id={}",
+            atom_id,
+            atom_canonical,
+            atom_id
+        );
+        return Ok(GraphIntegrationResult {
+            #[cfg(test)]
+            mentions_created: 0,
+            #[cfg(test)]
+            supersedes_created: 0,
+            #[cfg(test)]
+            from_session_created: false,
+            #[cfg(test)]
+            related_to_created: 0,
+        });
+    }
 
     let mentions_created =
         link_derived_mentions(conn, &atom_canonical, atom_id, extracted_entities, now)?;

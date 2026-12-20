@@ -424,3 +424,15 @@ fn test_build_agent_preserves_http_error_status_on_loopback() {
     let he = check_http_status(resp).unwrap_err();
     assert_eq!(he.status, 401);
 }
+
+#[test]
+fn test_broken_pipe_and_interrupted_are_retryable() {
+    assert!(is_retryable_io_error(&IoError::new(
+        ErrorKind::BrokenPipe,
+        "broken pipe"
+    )));
+    assert!(is_retryable_io_error(&IoError::new(
+        ErrorKind::Interrupted,
+        "interrupted"
+    )));
+}

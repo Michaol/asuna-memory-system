@@ -44,13 +44,21 @@ struct RebuildJob {
     progress: crate::index::rebuild::SharedProgress,
     /// C8: 与启动回填共用的执行锁（见 ToolHandler::exec_lock）。
     exec_lock: std::sync::Arc<std::sync::Mutex<()>>,
+    /// Shutdown signal so queued rebuild threads abort cleanly on server teardown.
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RebuildJob {
     fn run(self) {
-        // C8: 先拿执行锁再动 DB——rebuild 清空 turns/sessions 并按快照重填，
-        // 与回填并发写会互相吞行。poisoned 锁按 NEW-8 口径恢复。
-        let _guard = crate::util::recover_poison(&self.exec_lock);
+        // C8: 先带 shutdown 轮询拿执行锁再动 DB——rebuild 清空 turns/sessions 并按
+        // 快照重填，与回填并发写会互相吞行；若关机已置位则取消且不触碰 DB。
+        let Some(_guard) = super::acquire_exec_lock(&self.exec_lock, &self.shutdown) else {
+            mark_rebuild_failed(
+                &self.progress,
+                "cancelled: server shutting down".to_string(),
+            );
+            return;
+        };
         // init 段一并纳入 catch_unwind：任何 panic 都复位进度，不留 Running。
         let result =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.init_and_rebuild()));
@@ -446,7 +454,7 @@ impl ToolHandler {
     }
 
     pub(super) fn rebuild_index(&self) -> Result<Value, String> {
-        self.start_rebuild(|body| std::thread::Builder::new().spawn(body).map(|_| ()))
+        self.start_rebuild(|body| std::thread::Builder::new().spawn(body).map(Some))
     }
 
     /// W25b: Running 在 spawn 前置位作为并发占位（保住 already_running 语义），
@@ -455,7 +463,9 @@ impl ToolHandler {
     /// `spawn` 参数注入以便测试覆盖该失败路径。
     pub(super) fn start_rebuild(
         &self,
-        spawn: impl FnOnce(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>,
+        spawn: impl FnOnce(
+            Box<dyn FnOnce() + Send + 'static>,
+        ) -> std::io::Result<Option<std::thread::JoinHandle<()>>>,
     ) -> Result<Value, String> {
         let conversations_dir = self.config.conversations_dir();
         let db_path = self.config.profile_db_path();
@@ -477,6 +487,11 @@ impl ToolHandler {
             p.started_at = crate::util::time::now_unix_ms();
         }
 
+        // Reap any previously finished rebuild thread handle before storing the new one.
+        if let Some(prev) = self.rebuild_handle.borrow_mut().take() {
+            let _ = prev.join();
+        }
+
         let job = RebuildJob {
             conversations_dir,
             db_path,
@@ -485,12 +500,18 @@ impl ToolHandler {
             preview_length,
             progress,
             exec_lock: self.exec_lock.clone(),
+            shutdown: self.shutdown.clone(),
         };
         let body = move || job.run();
 
-        if let Err(e) = spawn(Box::new(body)) {
-            mark_rebuild_failed(&self.rebuild_progress, format!("spawn: {}", e));
-            return Err(format!("rebuild 线程启动失败: {}", e));
+        match spawn(Box::new(body)) {
+            Ok(handle) => {
+                *self.rebuild_handle.borrow_mut() = handle;
+            }
+            Err(e) => {
+                mark_rebuild_failed(&self.rebuild_progress, format!("spawn: {}", e));
+                return Err(format!("rebuild 线程启动失败: {}", e));
+            }
         }
 
         Ok(json!({

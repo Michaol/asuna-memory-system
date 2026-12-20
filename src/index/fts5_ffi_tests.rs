@@ -212,13 +212,11 @@ unsafe extern "C" fn record_pushed_token(
 unsafe extern "C" fn mock_fail_create_tokenizer_v2(
     _api: *mut fts5_api,
     _name: *const c_char,
-    user_data: *mut c_void,
+    _user_data: *mut c_void,
     _tokenizer: *mut fts5_tokenizer_v2,
-    x_destroy_fn: Option<unsafe extern "C" fn(*mut c_void)>,
+    _x_destroy_fn: Option<unsafe extern "C" fn(*mut c_void)>,
 ) -> c_int {
-    if let Some(destroy) = x_destroy_fn {
-        unsafe { destroy(user_data) };
-    }
+    // Matches SQLite FTS5 §7.1: xDestroy is NOT invoked on error return codes.
     SQLITE_ERROR
 }
 

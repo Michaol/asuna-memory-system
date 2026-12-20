@@ -204,7 +204,7 @@ pub fn drain_backfill_until_no_progress(
         // terminates, so unindexable atoms (which never leave pending) still break
         // the loop while genuine progress keeps draining until shutdown.
         let remaining = next.iter().filter(|(id, _)| processed.contains(id)).count();
-        let cleared = processed.len() - remaining;
+        let cleared = processed.len().saturating_sub(remaining);
         pending = next;
         if cleared == 0 {
             return Ok(true);
@@ -237,7 +237,7 @@ impl Db {
         let mut stmt = self.conn.prepare(
             "SELECT bm.id, bm.content FROM bounded_memory bm
              WHERE COALESCE(bm.memory_type, 'manual') = 'atom'
-               AND bm.content IS NOT NULL
+               AND bm.content IS NOT NULL AND TRIM(bm.content) != ''
                AND NOT EXISTS (
                    SELECT 1 FROM bounded_memory s WHERE s.supersedes_id = bm.id
                )
@@ -476,7 +476,7 @@ impl Db {
         let missing: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM bounded_memory bm
              WHERE COALESCE(bm.memory_type, 'manual') = 'atom'
-               AND bm.content IS NOT NULL
+               AND bm.content IS NOT NULL AND TRIM(bm.content) != ''
                AND NOT EXISTS (
                    SELECT 1 FROM bounded_memory s WHERE s.supersedes_id = bm.id
                )
@@ -621,5 +621,41 @@ mod tests {
             "zero-progress pass must break, not spin"
         );
         assert_eq!(pending.borrow().len(), 1, "unindexable atom stays pending");
+    }
+
+    #[test]
+    fn drain_handles_duplicate_ids_without_underflow() {
+        use std::cell::RefCell;
+        let step = RefCell::new(0usize);
+        let fetch = || {
+            let mut s = step.borrow_mut();
+            *s += 1;
+            if *s == 1 {
+                Ok(Some(vec![(1, "a".to_string())]))
+            } else {
+                // Returning duplicate matching IDs must saturate to 0, not underflow panic.
+                Ok(Some(vec![(1, "a".to_string()), (1, "a".to_string())]))
+            }
+        };
+        let run_pass = |_batch: &[(i64, String)]| Ok(true);
+        drain_backfill_until_no_progress(fetch, run_pass, None).unwrap();
+    }
+
+    #[test]
+    fn backfill_candidates_and_missing_count_skip_blank_content() {
+        let db = Db::open_memory().unwrap();
+        db.init_schema().unwrap();
+        db.conn()
+            .execute_batch(
+                "INSERT INTO bounded_memory (target, content, created_at, updated_at, memory_type)
+                 VALUES ('memory', '', 1, 1, 'atom'),
+                        ('memory', '   ', 2, 2, 'atom'),
+                        ('memory', 'real atom', 3, 3, 'atom');",
+            )
+            .unwrap();
+        let candidates = db.bounded_memory_backfill_candidates().unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].1, "real atom");
+        assert_eq!(db.count_atoms_missing_vec().unwrap(), 1);
     }
 }

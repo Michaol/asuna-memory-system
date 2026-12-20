@@ -99,6 +99,12 @@ impl GatewayConfig {
                 );
                 self.auth_enabled = true;
             }
+        } else if !self.api_key.is_empty() && !self.auth_enabled && explicit != Some(false) {
+            tracing::warn!(
+                "gateway.api_key is configured in config.json but gateway.auth_enabled is false; \
+                 authentication remains disabled on loopback. Set gateway.auth_enabled=true \
+                 (or AMS_GATEWAY_API_KEY) to enforce authentication."
+            );
         }
         resolve_bind_host_env(&mut self.bind_host);
     }

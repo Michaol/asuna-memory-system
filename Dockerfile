@@ -13,7 +13,12 @@ COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src && \
     printf 'fn main() {}\n' > src/main.rs && \
     cargo build --locked --release --bin asuna-memory && \
-    rm -rf src target/release/asuna-memory target/release/libasuna_memory* target/release/deps/asuna_memory* target/release/deps/libasuna_memory* target/release/.fingerprint/asuna-memory-*
+    rm -rf src \
+        target/release/asuna-memory \
+        target/release/libasuna_memory* \
+        target/release/deps/asuna_memory* \
+        target/release/deps/libasuna_memory* \
+        target/release/.fingerprint/asuna-memory-*
 
 # Copy real source tree and build release binary (--locked enforces Cargo.lock).
 COPY src ./src

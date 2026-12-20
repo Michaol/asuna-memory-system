@@ -43,16 +43,19 @@ impl Db {
     /// backfill, or a partially-applied backfill).
     pub(super) fn turns_fts_needs_backfill(&self) -> anyhow::Result<bool> {
         // D2-6: 计数比对取代"全空" EXISTS——部分缺失/孤儿 posting（FTS 行数多于
-        // 非 NULL preview 行数）同样触发修复。与 backfill 事务内 delete-all（W2.5）
-        // 配套，重回填幂等，不会叠加重复 posting。
-        let turn_count: i64 = self.conn.query_row(
+        // 非 NULL preview 行数）同样触发修复。与 backfill 事务内复查 + delete-all
+        // （W2.5）配套；两次 SELECT 置于同一 DEFERRED 读快照，消除跨提交假失配。
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Deferred,
+        )?;
+        let turn_count: i64 = tx.query_row(
             "SELECT COUNT(*) FROM turns WHERE preview IS NOT NULL",
             [],
             |r| r.get(0),
         )?;
         let fts_count: i64 =
-            self.conn
-                .query_row("SELECT COUNT(*) FROM turns_fts_docsize", [], |r| r.get(0))?;
+            tx.query_row("SELECT COUNT(*) FROM turns_fts_docsize", [], |r| r.get(0))?;
         Ok(turn_count != fts_count)
     }
 
@@ -103,7 +106,18 @@ impl Db {
 
     pub(super) fn backfill_turns_fts(&self) -> anyhow::Result<()> {
         // 单事务回填（J4）：WAL 下避免逐条提交 fsync。失败自动随 Drop 回滚。
+        // 进入写事务后复查计数：若并发写者已完成收敛则直接返回，避免无谓全表重建。
         let tx = self.immediate_tx()?;
+        let turn_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM turns WHERE preview IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let fts_count: i64 =
+            tx.query_row("SELECT COUNT(*) FROM turns_fts_docsize", [], |r| r.get(0))?;
+        if turn_count == fts_count {
+            return Ok(());
+        }
         Self::rebuild_turns_fts_on(&tx)?;
         tx.commit()?;
         Ok(())
@@ -257,16 +271,31 @@ impl Db {
     /// (including orphan postings when `bounded_memory` is empty) are healed.
     pub(super) fn maybe_backfill_bounded_memory_fts(&self, force: bool) -> anyhow::Result<()> {
         // D3-4: 读失败上抛（原 unwrap_or(false) 把故障伪装成"空表/已回填"，
-        // 静默跳过回填留下空索引）。
-        let bm_count: i64 =
-            self.conn
-                .query_row("SELECT COUNT(*) FROM bounded_memory", [], |r| r.get(0))?;
-        let fts_count: i64 =
-            self.conn
-                .query_row("SELECT COUNT(*) FROM bounded_memory_fts_docsize", [], |r| {
+        // 静默跳过回填留下空索引）。先在 DEFERRED 读快照中比较双计数，消除并发
+        // 写入引发的假失配；确需重建时进入 IMMEDIATE 写事务再次复查。
+        if !force {
+            let rtx = rusqlite::Transaction::new_unchecked(
+                &self.conn,
+                rusqlite::TransactionBehavior::Deferred,
+            )?;
+            let bm_count: i64 =
+                rtx.query_row("SELECT COUNT(*) FROM bounded_memory", [], |r| r.get(0))?;
+            let fts_count: i64 =
+                rtx.query_row("SELECT COUNT(*) FROM bounded_memory_fts_docsize", [], |r| {
                     r.get(0)
                 })?;
+            if bm_count == fts_count {
+                return Ok(());
+            }
+        }
 
+        let tx = self.immediate_tx()?;
+        let bm_count: i64 =
+            tx.query_row("SELECT COUNT(*) FROM bounded_memory", [], |r| r.get(0))?;
+        let fts_count: i64 =
+            tx.query_row("SELECT COUNT(*) FROM bounded_memory_fts_docsize", [], |r| {
+                r.get(0)
+            })?;
         if !force && bm_count == fts_count {
             return Ok(());
         }
@@ -274,10 +303,11 @@ impl Db {
             return Ok(());
         }
 
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO bounded_memory_fts(bounded_memory_fts) VALUES('rebuild')",
             [],
         )?;
+        tx.commit()?;
 
         tracing::info!(
             target: "asuna_memory::index::db",

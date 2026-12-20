@@ -252,11 +252,16 @@ fn preserve_fresh_sessions(
     t0: i64,
 ) -> anyhow::Result<()> {
     use rusqlite::OptionalExtension;
-    // 文件水位 re-stat：任一仍在 parsed 的文件与解析前 stat 不一致 ⇒ 该会话 parse
-    // 之后被触及 → 保留（DB 至少与 post-parse 文件一样新，见 file_stat）。
+    // 文件水位 re-stat：任一仍在 parsed 的文件与解析前 stat 不一致（或任一侧
+    // stat 缺失）⇒ 该会话 parse 之后被触及 → 保留（DB 至少与 post-parse 文件一样新，
+    // 见 file_stat；若同时已从 DB 删除，加入 preserve 以防复活）。
     let mut touched: HashSet<&str> = HashSet::new();
     for entry in parsed {
-        if file_stat(&entry.file_path) != entry.snap_stat {
+        let stat_unchanged = matches!(
+            (entry.snap_stat, file_stat(&entry.file_path)),
+            (Some(a), Some(b)) if a == b
+        );
+        if !stat_unchanged {
             touched.insert(entry.header.session_id.as_str());
         }
     }
@@ -289,16 +294,20 @@ fn preserve_fresh_sessions(
                 ))
             })
             .optional()?;
-        if let Some((created_at, updated_at, db_count, db_max_seq)) = wm {
-            if (updated_at > t0
-                || db_count > *snap_count
-                || db_max_seq > *snap_max_seq
-                || created_at > t0
-                || touched.contains(*sid))
-                && !preserve.iter().any(|s| s.as_str() == *sid)
-            {
-                preserve.push((*sid).to_string());
+        let should_preserve = match wm {
+            Some((created_at, updated_at, db_count, db_max_seq)) => {
+                updated_at > t0
+                    || db_count > *snap_count
+                    || db_max_seq > *snap_max_seq
+                    || created_at > t0
+                    || touched.contains(*sid)
             }
+            // 会话在 parse 后被并发从 DB 与磁盘删除时，加入 preserve 以从 parsed
+            // 中剔除，避免重建将已删会话复活。
+            None => touched.contains(*sid),
+        };
+        if should_preserve && !preserve.iter().any(|s| s.as_str() == *sid) {
+            preserve.push((*sid).to_string());
         }
     }
     // (b) sid 不在 parsed（文件缺失/窗口内新建）：仅窗口内触及者保留。
@@ -319,7 +328,13 @@ fn preserve_fresh_sessions(
     for row in rows {
         let (sid, created_at, updated_at, file_path) = row?;
         // 文件此刻存在＝parse 之后才出现（窗口内新建，BEGIN/戳可能早于 t0）→ 保留。
-        let file_appeared = file_path.is_some_and(|p| conversations_dir.join(p).exists());
+        // 必须要求非空、是常规文件且位于 conversations_dir 内（排除 "" / "." 误命中目录）。
+        let file_appeared = file_path.as_deref().is_some_and(|p| {
+            !p.is_empty() && {
+                let full = conversations_dir.join(p);
+                full.is_file() && crate::util::is_contained_in_dir(conversations_dir, &full)
+            }
+        });
         if !parsed_sids.contains(sid.as_str())
             && (created_at > t0 || updated_at > t0 || file_appeared)
             && !preserve.contains(&sid)

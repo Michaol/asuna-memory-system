@@ -68,7 +68,7 @@ impl PendingMdWrite {
 /// targets exist (MEMORY.md / USER.md are the only files this shell renders);
 /// any other `.md` name is rejected rather than guessed.
 fn md_target_from_path(path: &Path) -> anyhow::Result<&'static str> {
-    match path.file_name().and_then(|n| n.to_str()) {
+    match path.file_name().and_then(std::ffi::OsStr::to_str) {
         Some("MEMORY.md") => Ok("memory"),
         Some("USER.md") => Ok("user"),
         _ => anyhow::bail!("cannot infer memory target from {}", path.display()),
@@ -95,7 +95,7 @@ impl Drop for PendingMdWrite {
 pub(super) fn md_lock_path(path: &Path) -> PathBuf {
     let mut name = path
         .file_name()
-        .map(|n| n.to_os_string())
+        .map(std::ffi::OsStr::to_os_string)
         .unwrap_or_default();
     name.push(".lck");
     path.with_file_name(name)
@@ -193,17 +193,26 @@ type MdWriteRegistry = Mutex<std::collections::HashMap<PathBuf, Arc<MdWriteState
 const MD_WRITE_REGISTRY_CAP: usize = 256;
 
 /// C7: 规范化 registry key，使等价路径（相对/绝对、Windows `\\?\` verbatim 前缀、
-/// 大小写别名经 canonicalize）共享同一把锁/代际/快照状态。文件可能尚未创建，
-/// canonicalize 失败时回退“规范化父目录 + 文件名”；再失败回退绝对路径。
+/// 大小写别名经 canonicalize）共享同一把锁/代际/快照状态。嵌套父目录尚不存在时
+/// 向上回溯到最近存在的祖先目录 canonicalize 再拼回尾部组件，避免建目录前后分裂
+/// 成两个 MdWriteState 条目。
 fn registry_key(path: &Path) -> PathBuf {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     if let Ok(c) = std::fs::canonicalize(&abs) {
         return strip_verbatim_prefix(c);
     }
-    if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = abs.as_path();
+    while let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
+        missing.push(name.to_os_string());
         if let Ok(cp) = std::fs::canonicalize(parent) {
-            return strip_verbatim_prefix(cp).join(name);
+            let mut out = strip_verbatim_prefix(cp);
+            for comp in missing.iter().rev() {
+                out.push(comp);
+            }
+            return out;
         }
+        cur = parent;
     }
     abs
 }
@@ -458,5 +467,16 @@ mod tests {
         let _f = lock_md_file(&dir.join("MEMORY.md")).unwrap();
         std::fs::write(dir.join("ready"), b"1").unwrap();
         std::thread::sleep(Duration::from_secs(60));
+    }
+
+    #[test]
+    fn registry_key_stable_across_nested_dir_creation() {
+        let dir = tmp_dir("nested_key");
+        let md = dir.join("a").join("b").join("MEMORY.md");
+        let before = registry_key(&md);
+        std::fs::create_dir_all(md.parent().unwrap()).unwrap();
+        let after = registry_key(&md);
+        assert_eq!(before, after);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
