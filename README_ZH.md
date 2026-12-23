@@ -2,7 +2,7 @@
 
 > AI Agent 长期记忆系统 — MCP Server & HTTP Gateway
 
-[![Quality gate status](https://sonarcloud.io/api/project_badges/measure?project=Michaol_asuna-memory-system&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=Michaol_asuna-memory-system)
+[![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-254cc4)](./LICENSE) [![Quality gate status](https://sonarcloud.io/api/project_badges/measure?project=Michaol_asuna-memory-system&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=Michaol_asuna-memory-system)
 
 > SonarCloud 徽章由 CI 产出：GitHub Actions 的 `sonar` job 在每次 push 到 main 时扫描（配置：[sonar-project.properties](sonar-project.properties)）。强制门禁为 GitHub Actions：fmt / clippy `-D warnings` / cargo test / 插件 pytest，外加 Docker 构建冒烟——见 [.github/workflows/ci.yml](.github/workflows/ci.yml)。
 
@@ -374,6 +374,6 @@ JSON 格式，默认 `~/.asuna/config.json`。任意子集或 `{}` 均可启动�
 
 ## License
 
-MIT
+[MITNC-1.0](./LICENSE)
 
 第三方许可声明：内联 FTS5 `JiebaTokenizer`（`src/index/jieba_tokenizer.rs`）与 FTS5 v2 FFI 垫片（`src/index/fts5_ffi.rs`）改编自 MIT 许可的 `sqlite-simple-tokenizer` ——详见 [NOTICE.md](NOTICE.md) 与 [LICENSES/sqlite-simple-tokenizer-MIT](LICENSES/sqlite-simple-tokenizer-MIT)。

@@ -5,6 +5,7 @@ edition = "2021"
 rust-version = "1.89"
 description = "AI Agent Memory System - MCP Server"
 readme = "README.md"
+license-file = "LICENSE"
 
 [dependencies]
 rusqlite = { version = "0.43", features = ["bundled", "blob", "functions", "vtab", "hooks"] }

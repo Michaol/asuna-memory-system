@@ -2,7 +2,7 @@
 
 > Long-term memory system for AI Agents — MCP Server & HTTP Gateway
 
-[![Quality gate status](https://sonarcloud.io/api/project_badges/measure?project=Michaol_asuna-memory-system&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=Michaol_asuna-memory-system)
+[![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-254cc4)](./LICENSE) [![Quality gate status](https://sonarcloud.io/api/project_badges/measure?project=Michaol_asuna-memory-system&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=Michaol_asuna-memory-system)
 
 > The SonarCloud badge is produced by CI: the `sonar` job in GitHub Actions scans `main` on every push (config: [sonar-project.properties](sonar-project.properties)). The enforced gates are GitHub Actions: fmt / clippy `-D warnings` / cargo test / plugin pytest, plus a Docker build smoke job — see [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
@@ -495,6 +495,6 @@ Automatic security scanning (`scan_content`) strips invisible BiDi/Unicode-tag c
 
 ## License
 
-MIT
+[MITNC-1.0](./LICENSE)
 
 Third-party notices: the inline FTS5 `JiebaTokenizer` (`src/index/jieba_tokenizer.rs`) and the FTS5 v2 FFI shim (`src/index/fts5_ffi.rs`) are adapted from `sqlite-simple-tokenizer` under the MIT license — see [NOTICE.md](NOTICE.md) and [LICENSES/sqlite-simple-tokenizer-MIT](LICENSES/sqlite-simple-tokenizer-MIT).
